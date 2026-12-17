@@ -8,23 +8,22 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/AliyunContainerService/image-syncer/pkg/utils/auth"
-
-	"github.com/containers/image/v5/manifest"
-	specsv1 "github.com/opencontainers/image-spec/specs-go/v1"
-
 	"github.com/AliyunContainerService/image-syncer/pkg/utils"
-	"github.com/containers/image/v5/docker"
-	"github.com/containers/image/v5/types"
+	"github.com/AliyunContainerService/image-syncer/pkg/utils/auth"
 	"github.com/opencontainers/go-digest"
+	specsv1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"go.podman.io/image/v5/docker"
+	"go.podman.io/image/v5/manifest"
+	"go.podman.io/image/v5/types"
 )
 
-// ImageDestination is a reference of a remote image we will push to
+// ImageDestination is a reference of a remote image we will push to.
 type ImageDestination struct {
 	ref         types.ImageReference
 	destination types.ImageDestination
 	ctx         context.Context
 	sysctx      *types.SystemContext
+	blobCache   types.BlobInfoCache
 
 	// destination image description
 	registry    string
@@ -34,9 +33,17 @@ type ImageDestination struct {
 
 // NewImageDestination generates an ImageDestination by repository, the repository string must include tag or digest.
 // If username or password is empty, access to repository will be anonymous.
-func NewImageDestination(registry, repository, tagOrDigest, username, password string, insecure bool) (*ImageDestination, error) {
+func NewImageDestination(ctx context.Context, registry, repository, tagOrDigest, username, password string,
+	insecure bool, blobCache types.BlobInfoCache) (*ImageDestination, error) {
 	if strings.Contains(repository, ":") {
 		return nil, fmt.Errorf("repository string should not include ':'")
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if blobCache == nil {
+		blobCache = NoCache
 	}
 
 	// if tagOrDigest is empty, will attach to the "latest" tag
@@ -47,7 +54,7 @@ func NewImageDestination(registry, repository, tagOrDigest, username, password s
 
 	var sysctx *types.SystemContext
 	if insecure {
-		// destination registry is http service
+		// destination registry is http or self-signed tls service
 		sysctx = &types.SystemContext{
 			DockerInsecureSkipTLSVerify: types.OptionalBoolTrue,
 		}
@@ -55,9 +62,8 @@ func NewImageDestination(registry, repository, tagOrDigest, username, password s
 		sysctx = &types.SystemContext{}
 	}
 
-	ctx := context.WithValue(context.Background(), utils.CTXKey("ImageDestination"), repository)
+	ctx = context.WithValue(ctx, utils.CTXKey("ImageDestination"), repository)
 	if username != "" && password != "" {
-		//fmt.Printf("Credential processing for %s/%s ...\n", registry, repository)
 		if auth.IsGCRPermanentServiceAccountToken(registry, username) {
 			fmt.Printf("Getting oauth2 token for %s...\n", username)
 			token, expiry, err := auth.GCPTokenFromCreds(password)
@@ -85,15 +91,15 @@ func NewImageDestination(registry, repository, tagOrDigest, username, password s
 		destination: destination,
 		ctx:         ctx,
 		sysctx:      sysctx,
+		blobCache:   blobCache,
 		registry:    registry,
 		repository:  repository,
 		tagOrDigest: tagOrDigest,
 	}, nil
 }
 
-// PushManifest push a manifest file to destination image.
-// If instanceDigest is not nil, it contains a digest of the specific manifest instance to write the manifest for
-// (when the primary manifest is a manifest list); this should always be nil if the primary manifest is not a manifest list.
+// PushManifest pushes a manifest file to destination image.
+// If instanceDigest is not nil, it contains a digest of the specific manifest instance to write the manifest for.
 func (i *ImageDestination) PushManifest(manifestByte []byte, instanceDigest *digest.Digest) error {
 	return i.destination.PutManifest(i.ctx, manifestByte, instanceDigest)
 }
@@ -104,6 +110,7 @@ func (i *ImageDestination) CheckManifestChanged(destManifestBytes []byte, instan
 	return !manifestEqual(existManifestBytes, destManifestBytes)
 }
 
+// GetManifest retrieves the remote manifest (and recursively verifies sub-manifests exist for list/index types).
 func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 	var err error
 	var srcRef types.ImageReference
@@ -122,18 +129,19 @@ func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 
 	source, err := srcRef.NewImageSource(i.ctx, i.sysctx)
 	if err != nil {
-		// if the source cannot be created, manifest not exist
+		// if the source cannot be created, manifest does not exist
 		return nil
 	}
+	defer source.Close()
 
-	tManifestByte, mineType, err := source.GetManifest(i.ctx, instanceDigest)
+	tManifestByte, mimeType, err := source.GetManifest(i.ctx, instanceDigest)
 	if err != nil {
-		// if error happens, it's considered that the manifest not exist
+		// if error happens, it's considered that the manifest does not exist
 		return nil
 	}
 
-	// only for manifest list
-	switch mineType {
+	// Verify all sub-manifests referenced by a list or OCI index exist in destination.
+	switch mimeType {
 	case manifest.DockerV2ListMediaType:
 		manifestSchemaListObj, err := manifest.Schema2ListFromManifest(tManifestByte)
 		if err != nil {
@@ -143,7 +151,6 @@ func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 		for _, manifestDescriptorElem := range manifestSchemaListObj.Manifests {
 			mfstBytes := i.GetManifest(&manifestDescriptorElem.Digest)
 			if mfstBytes == nil {
-				// cannot find sub manifest, manifest list not exist
 				return nil
 			}
 		}
@@ -157,7 +164,6 @@ func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 		for _, manifestDescriptorElem := range ociIndexesObj.Manifests {
 			mfstBytes := i.GetManifest(&manifestDescriptorElem.Digest)
 			if mfstBytes == nil {
-				// cannot find sub manifest, manifest list not exist
 				return nil
 			}
 		}
@@ -166,45 +172,51 @@ func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 	return tManifestByte
 }
 
-// PutABlob push a blob to destination image
-func (i *ImageDestination) PutABlob(blob io.ReadCloser, blobInfo types.BlobInfo) error {
-	_, err := i.destination.PutBlob(i.ctx, blob, types.BlobInfo{
-		Digest: blobInfo.Digest,
-		Size:   blobInfo.Size,
-	}, NoCache, true)
-
-	// io.ReadCloser need to be close
+// PutABlob pushes a blob to destination image.
+func (i *ImageDestination) PutABlob(blob io.ReadCloser, blobInfo types.BlobInfo, isConfig bool) error {
 	defer blob.Close()
+
+	_, err := i.destination.PutBlob(i.ctx, blob, types.BlobInfo{
+		Digest:    blobInfo.Digest,
+		Size:      blobInfo.Size,
+		MediaType: blobInfo.MediaType,
+	}, i.blobCache, isConfig)
 
 	return err
 }
 
-// CheckBlobExist checks if a blob exist for destination and reuse exist blobs
+// CheckBlobExist checks if a blob exists for destination and tries to reuse/mount existing blobs via blobCache.
 func (i *ImageDestination) CheckBlobExist(blobInfo types.BlobInfo) (bool, error) {
 	exist, _, err := i.destination.TryReusingBlob(i.ctx, types.BlobInfo{
-		Digest: blobInfo.Digest,
-		Size:   blobInfo.Size,
-	}, NoCache, false)
+		Digest:    blobInfo.Digest,
+		Size:      blobInfo.Size,
+		MediaType: blobInfo.MediaType,
+	}, i.blobCache, false)
 
 	return exist, err
 }
 
-// Close a ImageDestination
+// Close closes an ImageDestination safely.
 func (i *ImageDestination) Close() error {
-	return i.destination.Close()
+	if i == nil || i.destination == nil {
+		return nil
+	}
+	err := i.destination.Close()
+	i.destination = nil
+	return err
 }
 
-// GetRegistry returns the registry of a ImageDestination
+// GetRegistry returns the registry of an ImageDestination.
 func (i *ImageDestination) GetRegistry() string {
 	return i.registry
 }
 
-// GetRepository returns the repository of a ImageDestination
+// GetRepository returns the repository of an ImageDestination.
 func (i *ImageDestination) GetRepository() string {
 	return i.repository
 }
 
-// GetTagOrDigest return the tag or digest of a ImageDestination
+// GetTagOrDigest returns the tag or digest of an ImageDestination.
 func (i *ImageDestination) GetTagOrDigest() string {
 	return i.tagOrDigest
 }
@@ -218,7 +230,7 @@ func manifestEqual(m1, m2 []byte) bool {
 	var b map[string]interface{}
 
 	if err := json.Unmarshal(m1, &a); err != nil {
-		//Received an unexpected manifest retrieval result, return false to trigger a fallback to the push task.
+		// Received an unexpected manifest retrieval result, return false to trigger a fallback to the push task.
 		return false
 	}
 	if err := json.Unmarshal(m2, &b); err != nil {

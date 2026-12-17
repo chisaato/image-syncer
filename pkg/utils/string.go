@@ -14,5 +14,5 @@ func RepoMathPrefix(repo, prefix string) bool {
 		return false
 	}
 
-	return string(s[0]) == "/" || string(prefix[len(prefix)-1]) == "/"
+	return len(s) == 0 || s[0] == '/' || s[0] == ':' || s[0] == '@' || prefix[len(prefix)-1] == '/'
 }

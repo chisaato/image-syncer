@@ -6,13 +6,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
-
-	"github.com/sirupsen/logrus"
-
 	"github.com/AliyunContainerService/image-syncer/pkg/utils"
-
-	"gopkg.in/yaml.v2"
+	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
+	"github.com/sirupsen/logrus"
+	"gopkg.in/yaml.v3"
 )
 
 // Config information of sync client
@@ -29,14 +26,14 @@ type Config struct {
 	archFilterList []string
 }
 
-// NewSyncConfig creates a Config struct
+// NewSyncConfig creates a Config struct.
 func NewSyncConfig(configFile, authFilePath, imageFilePath string,
-	osFilterList, archFilterList []string, logger *logrus.Logger) (*Config, error) {
+	osFilterList, archFilterList []string, disableExpandEnv bool, logger *logrus.Logger) (*Config, error) {
 	if len(configFile) == 0 && len(imageFilePath) == 0 {
 		return nil, fmt.Errorf("neither config.json nor images.json is provided")
 	}
 
-	if len(configFile) == 0 && len(authFilePath) == 0 {
+	if len(configFile) == 0 && len(authFilePath) == 0 && logger != nil {
 		logger.Warnf("[Warning] No authentication information found because neither " +
 			"config.json nor auth.json provided, image-syncer may not work fine.")
 	}
@@ -47,13 +44,18 @@ func NewSyncConfig(configFile, authFilePath, imageFilePath string,
 		if err := openAndDecode(configFile, &config); err != nil {
 			return nil, fmt.Errorf("decode config file %v failed, error %v", configFile, err)
 		}
+		if !disableExpandEnv {
+			config.AuthList = expandEnv(config.AuthList)
+		}
 	} else {
 		if len(authFilePath) != 0 {
 			if err := openAndDecode(authFilePath, &config.AuthList); err != nil {
 				return nil, fmt.Errorf("decode auth file %v error: %v", authFilePath, err)
 			}
 		}
-		config.AuthList = expandEnv(config.AuthList)
+		if !disableExpandEnv {
+			config.AuthList = expandEnv(config.AuthList)
+		}
 
 		if err := openAndDecode(imageFilePath, &config.ImageList); err != nil {
 			return nil, fmt.Errorf("decode image file %v error: %v", imageFilePath, err)
@@ -66,7 +68,7 @@ func NewSyncConfig(configFile, authFilePath, imageFilePath string,
 	return &config, nil
 }
 
-// Open json file and decode into target interface
+// Open json/yaml file and decode into target interface
 func openAndDecode(filePath string, target interface{}) error {
 	if !strings.HasSuffix(filePath, ".yaml") &&
 		!strings.HasSuffix(filePath, ".yml") &&
@@ -82,6 +84,7 @@ func openAndDecode(filePath string, target interface{}) error {
 	if err != nil {
 		return fmt.Errorf("open file %v error: %v", filePath, err)
 	}
+	defer file.Close()
 
 	if strings.HasSuffix(filePath, ".yaml") || strings.HasSuffix(filePath, ".yml") {
 		decoder := yaml.NewDecoder(file)
@@ -98,7 +101,7 @@ func openAndDecode(filePath string, target interface{}) error {
 	return nil
 }
 
-// GetAuth gets the authentication information in Config
+// GetAuth gets the authentication information in Config using longest-prefix matching.
 func (c *Config) GetAuth(repository string) (types.Auth, bool) {
 	auth := types.Auth{}
 	prefixLen := 0
@@ -107,6 +110,7 @@ func (c *Config) GetAuth(repository string) (types.Auth, bool) {
 	for key, value := range c.AuthList {
 		if matched := utils.RepoMathPrefix(repository, key); matched {
 			if len(key) > prefixLen {
+				prefixLen = len(key)
 				auth = value
 				exist = true
 			}
@@ -117,7 +121,7 @@ func (c *Config) GetAuth(repository string) (types.Auth, bool) {
 }
 
 func expandEnv(authMap map[string]types.Auth) map[string]types.Auth {
-	result := make(map[string]types.Auth)
+	result := make(map[string]types.Auth, len(authMap))
 
 	for registry, auth := range authMap {
 		pwd := os.ExpandEnv(auth.Password)

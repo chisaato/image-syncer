@@ -1,7 +1,16 @@
-.PHONY: cmd clean
+VERSION ?= dev
+LDFLAGS := -s -w -X github.com/AliyunContainerService/image-syncer/cmd.Version=$(VERSION)
 
-cmd: $(wildcard ./pkg/client/*.go ./pkg/sync/*.go ./pkg/tools/*.go ./cmd/*.go ./*.go)
-	go build -o image-syncer ./main.go
+.PHONY: cmd build test clean
 
-clean: 
-	rm image-syncer
+cmd: $(wildcard ./pkg/**/*.go ./cmd/*.go ./*.go)
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o image-syncer ./main.go
+
+build: cmd
+
+test:
+	go vet ./...
+	go test -race -v ./...
+
+clean:
+	rm -f image-syncer

@@ -1,27 +1,28 @@
 package task
 
 import (
+	"context"
 	"fmt"
-
-	"github.com/AliyunContainerService/image-syncer/pkg/utils"
 
 	"github.com/AliyunContainerService/image-syncer/pkg/concurrent"
 	"github.com/AliyunContainerService/image-syncer/pkg/sync"
+	"github.com/AliyunContainerService/image-syncer/pkg/utils"
 	"github.com/opencontainers/go-digest"
 )
 
-// ManifestTask sync a manifest from source to destination.
+// ManifestTask syncs a manifest from source to destination.
 type ManifestTask struct {
 	source      *sync.ImageSource
 	destination *sync.ImageDestination
 
-	// for manifest, this refers to a manifest list
+	// primary refers to the parent manifest list / OCI index task, if any.
 	primary Task
 
 	counter *concurrent.Counter
 
-	bytes  []byte
-	digest *digest.Digest
+	bytes      []byte
+	digest     *digest.Digest
+	onComplete func()
 }
 
 func NewManifestTask(manifestListTask Task, source *sync.ImageSource, destination *sync.ImageDestination,
@@ -36,17 +37,19 @@ func NewManifestTask(manifestListTask Task, source *sync.ImageSource, destinatio
 	}
 }
 
-func (m *ManifestTask) Run() ([]Task, string, error) {
+func (m *ManifestTask) Run(ctx context.Context) ([]Task, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+
 	var resultMsg string
 
-	//// random failure test
-	//rand.Seed(time.Now().UnixNano())
-	//if rand.Intn(100)%2 == 1 {
-	//	return nil, resultMsg, fmt.Errorf("random failure")
-	//}
-
 	if err := m.destination.PushManifest(m.bytes, m.digest); err != nil {
-		return nil, resultMsg, fmt.Errorf("failed to put manifest: %v", err)
+		return nil, resultMsg, fmt.Errorf("failed to put manifest: %w", err)
+	}
+
+	if m.onComplete != nil {
+		m.onComplete()
 	}
 
 	if m.primary == nil {
@@ -65,11 +68,17 @@ func (m *ManifestTask) GetPrimary() Task {
 }
 
 func (m *ManifestTask) Runnable() bool {
+	if m.counter == nil {
+		return true
+	}
 	count, _ := m.counter.Value()
 	return count == 0
 }
 
 func (m *ManifestTask) ReleaseOnce() bool {
+	if m.counter == nil {
+		return true
+	}
 	count, _ := m.counter.Decrease()
 	return count == 0
 }
@@ -87,7 +96,7 @@ func (m *ManifestTask) String() string {
 	if m.primary == nil {
 		srcTagOrDigest = m.GetSource().GetTagOrDigest()
 		dstTagOrDigest = m.GetDestination().GetTagOrDigest()
-	} else {
+	} else if m.digest != nil {
 		srcTagOrDigest = m.digest.String()
 		dstTagOrDigest = m.digest.String()
 	}

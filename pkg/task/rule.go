@@ -1,29 +1,54 @@
 package task
 
 import (
+	"context"
 	"fmt"
+	"time"
 
-	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
-
+	"github.com/AliyunContainerService/image-syncer/pkg/cache"
 	"github.com/AliyunContainerService/image-syncer/pkg/sync"
 	"github.com/AliyunContainerService/image-syncer/pkg/utils"
+	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
+	imgtypes "go.podman.io/image/v5/types"
 )
 
-// RuleTask analyze an image config rule ("xxx:xxx") and generates URLTask(s).
+// RuleTask analyzes an image config rule ("src:dst") and generates URLTask(s).
 type RuleTask struct {
 	source      string
 	destination string
 
 	osFilterList, archFilterList []string
+	attestationMode              sync.AttestationMode
 
 	getAuthFunc func(repository string) types.Auth
 
 	forceUpdate bool
+
+	blobCache imgtypes.BlobInfoCache
+	blobDedup *sync.BlobDeduplicator
+	blobSem   chan struct{}
+
+	syncCache *cache.SyncCache
+	cacheMode cache.Mode
+	cacheTTL  time.Duration
 }
 
-func NewRuleTask(source, destination string,
-	osFilterList, archFilterList []string,
-	getAuthFunc func(repository string) types.Auth, forceUpdate bool) (*RuleTask, error) {
+// RuleOptions configures runtime policies and shared helpers for a RuleTask.
+type RuleOptions struct {
+	OSFilterList    []string
+	ArchFilterList  []string
+	AttestationMode sync.AttestationMode
+	GetAuthFunc     func(repository string) types.Auth
+	ForceUpdate     bool
+	BlobCache       imgtypes.BlobInfoCache
+	BlobDedup       *sync.BlobDeduplicator
+	BlobSem         chan struct{}
+	SyncCache       *cache.SyncCache
+	CacheMode       cache.Mode
+	CacheTTL        time.Duration
+}
+
+func NewRuleTask(source, destination string, opts RuleOptions) (*RuleTask, error) {
 	if source == "" {
 		return nil, fmt.Errorf("source url should not be empty")
 	}
@@ -33,53 +58,70 @@ func NewRuleTask(source, destination string,
 	}
 
 	return &RuleTask{
-		source:         source,
-		destination:    destination,
-		getAuthFunc:    getAuthFunc,
-		osFilterList:   osFilterList,
-		archFilterList: archFilterList,
-		forceUpdate:    forceUpdate,
+		source:          source,
+		destination:     destination,
+		getAuthFunc:     opts.GetAuthFunc,
+		osFilterList:    opts.OSFilterList,
+		archFilterList:  opts.ArchFilterList,
+		attestationMode: opts.AttestationMode,
+		forceUpdate:     opts.ForceUpdate,
+		blobCache:       opts.BlobCache,
+		blobDedup:       opts.BlobDedup,
+		blobSem:         opts.BlobSem,
+		syncCache:       opts.SyncCache,
+		cacheMode:       opts.CacheMode,
+		cacheTTL:        opts.CacheTTL,
 	}, nil
 }
 
-func (r *RuleTask) Run() ([]Task, string, error) {
-	//// random failure test
-	//rand.Seed(time.Now().UnixNano())
-	//if rand.Intn(100)%2 == 1 {
-	//	return nil, "", fmt.Errorf("random failure")
-	//}
+func (r *RuleTask) Run(ctx context.Context) ([]Task, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 
 	// if source tag is not specific, get all tags of this source repo
-	sourceURLs, err := utils.GenerateRepoURLs(r.source, r.listAllTags)
+	sourceURLs, err := utils.GenerateRepoURLs(r.source, func(sourceRegistry, sourceRepository string) ([]string, error) {
+		return r.listAllTags(ctx, sourceRegistry, sourceRepository)
+	})
 	if err != nil {
-		return nil, "", fmt.Errorf("source url %s format error: %v", r.source, err)
+		return nil, "", fmt.Errorf("source url %s format error: %w", r.source, err)
 	}
 
 	// if destination tags or digest is not specific, reuse tags or digest of sourceURLs
 	destinationURLs, err := utils.GenerateRepoURLs(r.destination, func(registry, repository string) ([]string, error) {
-		var result []string
+		result := make([]string, 0, len(sourceURLs))
 		for _, item := range sourceURLs {
 			result = append(result, item.GetTagOrDigest())
 		}
 		return result, nil
 	})
 	if err != nil {
-		return nil, "", fmt.Errorf("source url %s format error: %v", r.source, err)
+		return nil, "", fmt.Errorf("destination url %s format error: %w", r.destination, err)
 	}
 
-	// TODO: remove duplicated sourceURL and destinationURL pair?
 	if err = checkSourceAndDestinationURLs(sourceURLs, destinationURLs); err != nil {
-		return nil, "", fmt.Errorf("failed to check source and destination urls for %s:%s: %v",
+		return nil, "", fmt.Errorf("failed to check source and destination urls for %s:%s: %w",
 			r.source, r.destination, err)
 	}
 
-	var results []Task
+	results := make([]Task, 0, len(sourceURLs))
 	for index, s := range sourceURLs {
 		results = append(results,
 			NewURLTask(s, destinationURLs[index],
 				r.getAuthFunc(s.GetURLWithoutTagOrDigest()),
 				r.getAuthFunc(destinationURLs[index].GetURLWithoutTagOrDigest()),
-				r.osFilterList, r.archFilterList, r.forceUpdate,
+				URLOptions{
+					OSFilterList:    r.osFilterList,
+					ArchFilterList:  r.archFilterList,
+					AttestationMode: r.attestationMode,
+					ForceUpdate:     r.forceUpdate,
+					BlobCache:       r.blobCache,
+					BlobDedup:       r.blobDedup,
+					BlobSem:         r.blobSem,
+					SyncCache:       r.syncCache,
+					CacheMode:       r.cacheMode,
+					CacheTTL:        r.cacheTTL,
+				},
 			),
 		)
 	}
@@ -92,12 +134,10 @@ func (r *RuleTask) GetPrimary() Task {
 }
 
 func (r *RuleTask) Runnable() bool {
-	// always runnable
 	return true
 }
 
 func (r *RuleTask) ReleaseOnce() bool {
-	// do nothing
 	return true
 }
 
@@ -117,14 +157,15 @@ func (r *RuleTask) Type() Type {
 	return RuleType
 }
 
-func (r *RuleTask) listAllTags(sourceRegistry, sourceRepository string) ([]string, error) {
+func (r *RuleTask) listAllTags(ctx context.Context, sourceRegistry, sourceRepository string) ([]string, error) {
 	auth := r.getAuthFunc(sourceRegistry + "/" + sourceRepository)
 
-	imageSource, err := sync.NewImageSource(sourceRegistry, sourceRepository, "",
-		auth.Username, auth.Password, auth.Insecure)
+	imageSource, err := sync.NewImageSource(ctx, sourceRegistry, sourceRepository, "",
+		auth.Username, auth.Password, auth.Insecure, r.blobCache)
 	if err != nil {
-		return nil, fmt.Errorf("generate %s image source error: %v", sourceRegistry+"/"+sourceRepository, err)
+		return nil, fmt.Errorf("generate %s image source error: %w", sourceRegistry+"/"+sourceRepository, err)
 	}
+	defer imageSource.Close()
 
 	return imageSource.GetSourceRepoTags()
 }

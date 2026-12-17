@@ -1,59 +1,87 @@
 package task
 
 import (
+	"context"
 	"fmt"
 
-	"github.com/docker/go-units"
-
 	"github.com/AliyunContainerService/image-syncer/pkg/sync"
-	"github.com/containers/image/v5/types"
+	"github.com/docker/go-units"
+	"go.podman.io/image/v5/types"
 )
 
-// BlobTask sync a blob which belongs to the primary ManifestTask.
+// BlobTask syncs a blob which belongs to the primary ManifestTask.
 type BlobTask struct {
 	primary Task
 
-	info types.BlobInfo
+	info     types.BlobInfo
+	isConfig bool
+
+	dedup *sync.BlobDeduplicator
+	sem   chan struct{}
 }
 
-func NewBlobTask(manifestTask Task, info types.BlobInfo) *BlobTask {
+func NewBlobTask(manifestTask Task, info types.BlobInfo, isConfig bool, dedup *sync.BlobDeduplicator, sem chan struct{}) *BlobTask {
 	return &BlobTask{
-		primary: manifestTask,
-		info:    info,
+		primary:  manifestTask,
+		info:     info,
+		isConfig: isConfig,
+		dedup:    dedup,
+		sem:      sem,
 	}
 }
 
-func (b *BlobTask) Run() ([]Task, string, error) {
-	var resultMsg string
+func (b *BlobTask) Run(ctx context.Context) ([]Task, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 
-	//// random failure test
-	//rand.Seed(time.Now().UnixNano())
-	//if rand.Intn(100)%2 == 1 {
-	//	return nil, resultMsg, fmt.Errorf("random failure")
-	//}
+	var resultMsg string
 
 	dst := b.primary.GetDestination()
 	src := b.primary.GetSource()
 
-	blobExist, err := dst.CheckBlobExist(b.info)
-	if err != nil {
-		return nil, resultMsg, fmt.Errorf("failed to check blob %s(%v) exist: %v", b.info.Digest, b.info.Size, err)
-	}
+	dedupKey := dst.GetRegistry() + "/" + dst.GetRepository() + "@" + b.info.Digest.String()
 
-	// ignore exist blob
-	if !blobExist {
-		// pull a blob from source
+	skipped, err := b.dedup.Do(dedupKey, func() (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+
+		blobExist, err := dst.CheckBlobExist(b.info)
+		if err != nil {
+			return false, fmt.Errorf("failed to check blob %s(%v) exist: %w", b.info.Digest, b.info.Size, err)
+		}
+		if blobExist {
+			return true, nil
+		}
+
+		if b.sem != nil {
+			select {
+			case b.sem <- struct{}{}:
+				defer func() { <-b.sem }()
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+
 		blob, size, err := src.GetABlob(b.info)
 		if err != nil {
-			return nil, resultMsg, fmt.Errorf("failed to get blob %s(%v): %v", b.info.Digest, size, err)
+			return false, fmt.Errorf("failed to get blob %s(%v): %w", b.info.Digest, size, err)
 		}
 
-		b.info.Size = size
-		// push a blob to destination
-		if err = dst.PutABlob(blob, b.info); err != nil {
-			return nil, resultMsg, fmt.Errorf("failed to put blob %s(%v): %v", b.info.Digest, b.info.Size, err)
+		info := b.info
+		info.Size = size
+		if err = dst.PutABlob(blob, info, b.isConfig); err != nil {
+			return false, fmt.Errorf("failed to put blob %s(%v): %w", info.Digest, info.Size, err)
 		}
-	} else {
+
+		return false, nil
+	})
+	if err != nil {
+		return nil, resultMsg, err
+	}
+
+	if skipped {
 		resultMsg = "ignore exist blob"
 	}
 
@@ -69,12 +97,10 @@ func (b *BlobTask) GetPrimary() Task {
 }
 
 func (b *BlobTask) Runnable() bool {
-	// always runnable
 	return true
 }
 
 func (b *BlobTask) ReleaseOnce() bool {
-	// do nothing
 	return true
 }
 

@@ -1,30 +1,58 @@
 package client
 
 import (
+	"container/list"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
+	gosync "sync"
 	"time"
 
+	"github.com/AliyunContainerService/image-syncer/pkg/cache"
+	"github.com/AliyunContainerService/image-syncer/pkg/concurrent"
+	"github.com/AliyunContainerService/image-syncer/pkg/sync"
+	"github.com/AliyunContainerService/image-syncer/pkg/task"
+	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
 	"github.com/fatih/color"
 	"github.com/panjf2000/ants/v2"
 	"github.com/sirupsen/logrus"
-	"gopkg.in/yaml.v2"
-
-	"github.com/AliyunContainerService/image-syncer/pkg/concurrent"
-	"github.com/AliyunContainerService/image-syncer/pkg/task"
-	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
+	imgtypes "go.podman.io/image/v5/types"
+	"gopkg.in/yaml.v3"
 )
 
-// Client describes a synchronization client
+// Options configures a synchronization Client.
+type Options struct {
+	ConfigFile         string
+	AuthFile           string
+	ImagesFile         string
+	LogFile            string
+	SuccessImagesFile  string
+	OutputImagesFormat string
+	ProcNum            int
+	BlobProcNum        int
+	Retries            int
+	OSFilterList       []string
+	ArchFilterList     []string
+	AttestationMode    string
+	CacheFile          string
+	CacheMode          string
+	CacheTTL           time.Duration
+	ForceUpdate        bool
+	DisableExpandEnv   bool
+}
+
+// Client describes a synchronization client.
 type Client struct {
-	taskList       *concurrent.List
+	scheduler      *taskScheduler
 	failedTaskList *concurrent.List
+	permanentFails *concurrent.List
 
 	taskCounter       *concurrent.Counter
 	failedTaskCounter *concurrent.Counter
 
-	// TODO: print failed images? but this might be difficult because image sync rule might be illegal
 	successImagesList                     *concurrent.ImageList
 	successImagesFile, outputImagesFormat string
 
@@ -34,42 +62,131 @@ type Client struct {
 	retries    int
 	logger     *logrus.Logger
 
-	forceUpdate bool
+	forceUpdate     bool
+	attestationMode sync.AttestationMode
+
+	blobCache imgtypes.BlobInfoCache
+	blobDedup *sync.BlobDeduplicator
+	blobSem   chan struct{}
+
+	syncCache *cache.SyncCache
+	cacheFile string
+	cacheMode cache.Mode
+	cacheTTL  time.Duration
 }
 
-// NewSyncClient creates a synchronization client
-func NewSyncClient(configFile, authFile, imagesFile, logFile, successImagesFile, outputImagesFormat string,
-	routineNum, retries int, osFilterList, archFilterList []string, forceUpdate bool) (*Client, error) {
+type taskScheduler struct {
+	mu     gosync.Mutex
+	cond   *gosync.Cond
+	queue  *list.List
+	active int
+}
 
-	logger := NewFileLogger(logFile)
+func newTaskScheduler() *taskScheduler {
+	s := &taskScheduler{
+		queue: list.New(),
+	}
+	s.cond = gosync.NewCond(&s.mu)
+	return s
+}
 
-	config, err := NewSyncConfig(configFile, authFile, imagesFile, osFilterList, archFilterList, logger)
+func (s *taskScheduler) pushBack(t task.Task) {
+	s.mu.Lock()
+	s.queue.PushBack(t)
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+func (s *taskScheduler) pushFrontAll(tasks []task.Task, counter *concurrent.Counter) {
+	s.mu.Lock()
+	for _, t := range tasks {
+		s.queue.PushFront(t)
+		counter.IncreaseTotal()
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+func (s *taskScheduler) workerDone() {
+	s.mu.Lock()
+	s.active--
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+// NewSyncClient creates a synchronization client.
+func NewSyncClient(opts Options) (*Client, error) {
+	logger := NewFileLogger(opts.LogFile)
+
+	attMode, err := sync.ParseAttestationMode(opts.AttestationMode)
+	if err != nil {
+		return nil, err
+	}
+
+	cMode, err := cache.ParseMode(opts.CacheMode)
+	if err != nil {
+		return nil, err
+	}
+
+	config, err := NewSyncConfig(opts.ConfigFile, opts.AuthFile, opts.ImagesFile,
+		opts.OSFilterList, opts.ArchFilterList, opts.DisableExpandEnv, logger)
 	if err != nil {
 		return nil, fmt.Errorf("generate config error: %v", err)
 	}
 
+	syncCache, cacheErr := cache.Load(opts.CacheFile)
+	if cacheErr != nil {
+		logger.Warnf("Failed to load sync cache %s (%v), starting with empty cache.", opts.CacheFile, cacheErr)
+	}
+
+	procNum := opts.ProcNum
+	if procNum <= 0 {
+		procNum = 5
+	}
+
+	var blobSem chan struct{}
+	if opts.BlobProcNum > 0 {
+		blobSem = make(chan struct{}, opts.BlobProcNum)
+	}
+
 	return &Client{
-		taskList:       concurrent.NewList(),
+		scheduler:      newTaskScheduler(),
 		failedTaskList: concurrent.NewList(),
+		permanentFails: concurrent.NewList(),
 
 		taskCounter:       concurrent.NewCounter(0, 0),
 		failedTaskCounter: concurrent.NewCounter(0, 0),
 
 		successImagesList:  concurrent.NewImageList(),
-		successImagesFile:  successImagesFile,
-		outputImagesFormat: outputImagesFormat,
+		successImagesFile:  opts.SuccessImagesFile,
+		outputImagesFormat: opts.OutputImagesFormat,
 
-		config:     config,
-		routineNum: routineNum,
-		retries:    retries,
+		config: config,
+
+		routineNum: procNum,
+		retries:    opts.Retries,
 		logger:     logger,
 
-		forceUpdate: forceUpdate,
+		forceUpdate:     opts.ForceUpdate,
+		attestationMode: attMode,
+
+		blobCache: sync.NewBlobInfoCache(),
+		blobDedup: sync.NewBlobDeduplicator(),
+		blobSem:   blobSem,
+
+		syncCache: syncCache,
+		cacheFile: opts.CacheFile,
+		cacheMode: cMode,
+		cacheTTL:  opts.CacheTTL,
 	}, nil
 }
 
-// Run is main function of a synchronization client
-func (c *Client) Run() error {
+// Run executes the synchronization pipeline until completion or context cancellation.
+func (c *Client) Run(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	start := time.Now()
 
 	imageList, err := types.NewImageList(c.config.ImageList)
@@ -79,45 +196,59 @@ func (c *Client) Run() error {
 
 	for source, destList := range imageList {
 		for _, dest := range destList {
-			// TODO: support multiple destinations for one task
-			ruleTask, err := task.NewRuleTask(source, dest,
-				c.config.osFilterList, c.config.archFilterList,
-				func(repository string) types.Auth {
+			ruleTask, err := task.NewRuleTask(source, dest, task.RuleOptions{
+				OSFilterList:    c.config.osFilterList,
+				ArchFilterList:  c.config.archFilterList,
+				AttestationMode: c.attestationMode,
+				GetAuthFunc: func(repository string) types.Auth {
 					auth, exist := c.config.GetAuth(repository)
 					if !exist {
 						c.logger.Infof("Auth information not found for %v, access will be anonymous.", repository)
 					}
 					return auth
-				}, c.forceUpdate)
+				},
+				ForceUpdate: c.forceUpdate,
+				BlobCache:   c.blobCache,
+				BlobDedup:   c.blobDedup,
+				BlobSem:     c.blobSem,
+				SyncCache:   c.syncCache,
+				CacheMode:   c.cacheMode,
+				CacheTTL:    c.cacheTTL,
+			})
 			if err != nil {
 				return fmt.Errorf("failed to generate rule task for %s -> %s: %v", source, dest, err)
 			}
 
-			c.taskList.PushBack(ruleTask)
+			c.scheduler.pushBack(ruleTask)
 			c.taskCounter.IncreaseTotal()
 		}
 	}
 
-	routinePool, _ := ants.NewPoolWithFunc(c.routineNum, func(i interface{}) {
+	routinePool, err := ants.NewPoolWithFunc(c.routineNum, func(i interface{}) {
+		defer c.scheduler.workerDone()
+
 		tTask, ok := i.(task.Task)
 		if !ok {
 			c.logger.Errorf("invalid task %v", i)
 			return
 		}
 
-		nextTasks, message, err := tTask.Run()
+		nextTasks, message, err := tTask.Run(ctx)
 		count, total := c.taskCounter.Increase()
 		finishedNumString := color.New(color.FgGreen).Sprintf("%d", count)
 		totalNumString := color.New(color.FgGreen).Sprintf("%d", total)
 
 		if err != nil {
-			c.failedTaskList.PushBack(tTask)
-			c.failedTaskCounter.IncreaseTotal()
-			c.logger.Errorf("Failed to executed %v: %v. Now %v/%v tasks have been processed.", tTask.String(), err,
+			if isRetryableError(err) && ctx.Err() == nil {
+				c.failedTaskList.PushBack(tTask)
+				c.failedTaskCounter.IncreaseTotal()
+			} else {
+				c.permanentFails.PushBack(tTask)
+			}
+			c.logger.Errorf("Failed to execute %v: %v. Now %v/%v tasks have been processed.", tTask.String(), err,
 				finishedNumString, totalNumString)
 		} else {
-			if tTask.Type() == task.ManifestType {
-				// TODO: the ignored images will not be recorded in success images list
+			if tTask.Type() == task.ManifestType && tTask.GetPrimary() == nil {
 				c.successImagesList.Add(tTask.GetSource().String(), tTask.GetDestination().String())
 			}
 
@@ -130,43 +261,77 @@ func (c *Client) Run() error {
 			}
 		}
 
-		for _, t := range nextTasks {
-			c.taskList.PushFront(t)
-			c.taskCounter.IncreaseTotal()
+		if len(nextTasks) > 0 {
+			c.scheduler.pushFrontAll(nextTasks, c.taskCounter)
 		}
 	})
+	if err != nil {
+		return fmt.Errorf("failed to create worker pool: %w", err)
+	}
 	defer routinePool.Release()
 
-	if err = c.handleTasks(routinePool); err != nil {
+	if err = c.handleTasks(ctx, routinePool); err != nil && !errors.Is(err, context.Canceled) {
 		c.logger.Errorf("Failed to handle tasks: %v", err)
 	}
 
-	for times := 0; times < c.retries; times++ {
-		c.taskCounter, c.failedTaskCounter = c.failedTaskCounter, concurrent.NewCounter(0, 0)
-
-		if c.failedTaskList.Len() != 0 {
-			c.taskList.PushBackList(c.failedTaskList)
-			c.failedTaskList.Reset()
+	for times := 0; times < c.retries && ctx.Err() == nil; times++ {
+		if c.failedTaskList.Len() == 0 {
+			break
 		}
 
-		if c.taskList.Len() != 0 {
-			// retry to handle task
-			c.logger.Infof("Start to retry tasks, please wait ...")
-			if err = c.handleTasks(routinePool); err != nil {
-				c.logger.Errorf("Failed to handle tasks: %v", err)
+		backoff := time.Second << times
+		if backoff > 15*time.Second {
+			backoff = 15 * time.Second
+		}
+
+		c.logger.Infof("Waiting %v before retry round %d/%d (%d failed tasks)...",
+			backoff, times+1, c.retries, c.failedTaskList.Len())
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			break
+		}
+
+		c.taskCounter, c.failedTaskCounter = c.failedTaskCounter, concurrent.NewCounter(0, 0)
+		for {
+			item := c.failedTaskList.PopFront()
+			if item == nil {
+				break
 			}
+			if t, ok := item.(task.Task); ok {
+				c.scheduler.pushBack(t)
+			}
+		}
+
+		if err = c.handleTasks(ctx, routinePool); err != nil && !errors.Is(err, context.Canceled) {
+			c.logger.Errorf("Failed to handle tasks: %v", err)
 		}
 	}
 
+	closeTaskHandles(c.failedTaskList)
+	closeTaskHandles(c.permanentFails)
+
+	totalFailed := c.failedTaskList.Len() + c.permanentFails.Len()
+
+	if saveErr := c.syncCache.Save(c.cacheFile); saveErr != nil {
+		c.logger.Errorf("Failed to save sync cache %s: %v", c.cacheFile, saveErr)
+	}
+
 	endMsg := fmt.Sprintf("Synchronization finished, %v tasks failed, cost %v.",
-		c.failedTaskList.Len(), time.Since(start).String())
-	c.logger.Infof(color.New(color.FgGreen).Sprintf(endMsg))
+		totalFailed, time.Since(start).String())
+	c.logger.Info(color.New(color.FgGreen).Sprint(endMsg))
 
 	if len(c.successImagesFile) != 0 {
 		file, err := os.OpenFile(c.successImagesFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0666)
 		if err != nil {
 			return fmt.Errorf("open file %v error: %v", c.successImagesFile, err)
 		}
+		defer file.Close()
 
 		if c.outputImagesFormat == "json" {
 			encoder := json.NewEncoder(file)
@@ -181,28 +346,101 @@ func (c *Client) Run() error {
 		}
 	}
 
-	_, failedSyncTaskCountTotal := c.failedTaskCounter.Value()
-	if failedSyncTaskCountTotal != 0 {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if totalFailed != 0 {
 		return fmt.Errorf("failed tasks exist")
 	}
 	return nil
 }
 
-func (c *Client) handleTasks(routinePool *ants.PoolWithFunc) error {
+func (c *Client) handleTasks(ctx context.Context, routinePool *ants.PoolWithFunc) error {
+	stop := context.AfterFunc(ctx, func() {
+		c.scheduler.mu.Lock()
+		c.scheduler.cond.Broadcast()
+		c.scheduler.mu.Unlock()
+	})
+	defer stop()
+
 	for {
-		item := c.taskList.PopFront()
-		// no more tasks need to handle
-		if item == nil {
-			if routinePool.Running() == 0 {
-				break
-			}
-			time.Sleep(1 * time.Second)
-			continue
+		c.scheduler.mu.Lock()
+		for c.scheduler.queue.Len() == 0 && c.scheduler.active > 0 && ctx.Err() == nil {
+			c.scheduler.cond.Wait()
 		}
 
+		if ctx.Err() != nil {
+			c.scheduler.queue.Init()
+			for c.scheduler.active > 0 {
+				c.scheduler.cond.Wait()
+			}
+			c.scheduler.mu.Unlock()
+			return ctx.Err()
+		}
+
+		if c.scheduler.queue.Len() == 0 && c.scheduler.active == 0 {
+			c.scheduler.mu.Unlock()
+			return nil
+		}
+
+		front := c.scheduler.queue.Front()
+		c.scheduler.queue.Remove(front)
+		item := front.Value.(task.Task)
+		c.scheduler.active++
+		c.scheduler.mu.Unlock()
+
 		if err := routinePool.Invoke(item); err != nil {
+			c.scheduler.workerDone()
 			return fmt.Errorf("failed to invoke routine: %v", err)
 		}
 	}
-	return nil
+}
+
+func closeTaskHandles(l *concurrent.List) {
+	if l == nil {
+		return
+	}
+	for {
+		item := l.PopFront()
+		if item == nil {
+			break
+		}
+		if t, ok := item.(task.Task); ok {
+			if src := t.GetSource(); src != nil {
+				_ = src.Close()
+			}
+			if dst := t.GetDestination(); dst != nil {
+				_ = dst.Close()
+			}
+		}
+	}
+}
+
+func isRetryableError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+
+	msg := strings.ToLower(err.Error())
+	nonRetryablePatterns := []string{
+		"unauthorized",
+		"authentication required",
+		"access denied",
+		"requested access to the resource is denied",
+		"forbidden",
+		"manifest unknown",
+		"name unknown",
+		"unsupported manifest type",
+		"should not include",
+		"format error",
+		"invalid tag regex",
+		"invalid repository url",
+		"the digest of source and destination must match",
+	}
+	for _, pat := range nonRetryablePatterns {
+		if strings.Contains(msg, pat) {
+			return false
+		}
+	}
+	return true
 }

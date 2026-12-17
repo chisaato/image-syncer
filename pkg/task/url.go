@@ -1,20 +1,35 @@
 package task
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
 
-	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
-
+	"github.com/AliyunContainerService/image-syncer/pkg/cache"
 	"github.com/AliyunContainerService/image-syncer/pkg/concurrent"
-	"github.com/containers/image/v5/manifest"
-
-	"github.com/AliyunContainerService/image-syncer/pkg/utils"
-
 	"github.com/AliyunContainerService/image-syncer/pkg/sync"
+	"github.com/AliyunContainerService/image-syncer/pkg/utils"
+	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
+	"github.com/opencontainers/go-digest"
+	imgtypes "go.podman.io/image/v5/types"
 )
 
-// URLTask converts an image RepoURL pair (specific tag) to BlobTask(s) and ManifestTask(s).
+// URLOptions configures filtering, caching, and concurrency controls for a URLTask.
+type URLOptions struct {
+	OSFilterList    []string
+	ArchFilterList  []string
+	AttestationMode sync.AttestationMode
+	ForceUpdate     bool
+	BlobCache       imgtypes.BlobInfoCache
+	BlobDedup       *sync.BlobDeduplicator
+	BlobSem         chan struct{}
+	SyncCache       *cache.SyncCache
+	CacheMode       cache.Mode
+	CacheTTL        time.Duration
+}
+
+// URLTask converts an image RepoURL pair (specific tag or digest) to BlobTask(s) and ManifestTask(s).
 type URLTask struct {
 	source      *utils.RepoURL
 	destination *utils.RepoURL
@@ -23,41 +38,94 @@ type URLTask struct {
 	destinationAuth types.Auth
 
 	osFilterList, archFilterList []string
+	attestationMode              sync.AttestationMode
 
 	forceUpdate bool
+
+	blobCache imgtypes.BlobInfoCache
+	blobDedup *sync.BlobDeduplicator
+	blobSem   chan struct{}
+
+	syncCache *cache.SyncCache
+	cacheMode cache.Mode
+	cacheTTL  time.Duration
 }
 
 func NewURLTask(source, destination *utils.RepoURL,
-	sourceAuth, destinationAuth types.Auth,
-	osFilterList, archFilterList []string,
-	forceUpdate bool) Task {
+	sourceAuth, destinationAuth types.Auth, opts URLOptions) Task {
 	return &URLTask{
 		source:          source,
 		destination:     destination,
 		sourceAuth:      sourceAuth,
 		destinationAuth: destinationAuth,
-		osFilterList:    osFilterList,
-		archFilterList:  archFilterList,
-		forceUpdate:     forceUpdate,
+		osFilterList:    opts.OSFilterList,
+		archFilterList:  opts.ArchFilterList,
+		attestationMode: opts.AttestationMode,
+		forceUpdate:     opts.ForceUpdate,
+		blobCache:       opts.BlobCache,
+		blobDedup:       opts.BlobDedup,
+		blobSem:         opts.BlobSem,
+		syncCache:       opts.SyncCache,
+		cacheMode:       opts.CacheMode,
+		cacheTTL:        opts.CacheTTL,
 	}
 }
 
-func (u *URLTask) Run() ([]Task, string, error) {
-	imageSource, err := sync.NewImageSource(u.source.GetRegistry(), u.source.GetRepo(), u.source.GetTagOrDigest(),
-		u.sourceAuth.Username, u.sourceAuth.Password, u.sourceAuth.Insecure)
-	if err != nil {
-		return nil, "", fmt.Errorf("generate %s image source error: %v", u.source.String(), err)
+func (u *URLTask) Run(ctx context.Context) ([]Task, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
 	}
 
-	imageDestination, err := sync.NewImageDestination(u.destination.GetRegistry(), u.destination.GetRepo(),
-		u.destination.GetTagOrDigest(), u.destinationAuth.Username, u.destinationAuth.Password, u.destinationAuth.Insecure)
-	if err != nil {
-		return nil, "", fmt.Errorf("generate %s image destination error: %v", u.destination.String(), err)
+	cacheKey := cache.Key(u.source.String(), u.destination.String(),
+		u.osFilterList, u.archFilterList, string(u.attestationMode))
+
+	// Fast path 1: TTL cache hit skips with zero network requests.
+	if !u.forceUpdate && u.syncCache != nil {
+		if entry, ok := u.syncCache.Get(cacheKey); ok {
+			if u.cacheMode == cache.ModeTTL && u.cacheTTL > 0 && time.Since(entry.SyncedAt) < u.cacheTTL {
+				return nil, "skip synchronization because cache entry is fresh (ttl)", nil
+			}
+		}
 	}
 
-	tasks, msg, err := u.generateSyncTasks(imageSource, imageDestination, u.osFilterList, u.archFilterList)
+	imageSource, err := sync.NewLazyImageSource(ctx, u.source.GetRegistry(), u.source.GetRepo(), u.source.GetTagOrDigest(),
+		u.sourceAuth.Username, u.sourceAuth.Password, u.sourceAuth.Insecure, u.blobCache)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate manifest/blob tasks: %v", err)
+		return nil, "", fmt.Errorf("generate %s image source error: %w", u.source.String(), err)
+	}
+
+	// Fast path 2: Digest cache hit verifies source digest via a lightweight HEAD request
+	// without downloading manifests or opening the destination registry.
+	if !u.forceUpdate && u.syncCache != nil {
+		if entry, ok := u.syncCache.Get(cacheKey); ok && entry.SourceDigest != "" {
+			if u.cacheTTL == 0 || time.Since(entry.SyncedAt) < u.cacheTTL {
+				if liveDigest, headErr := imageSource.GetManifestDigest(); headErr == nil &&
+					liveDigest != "" && liveDigest.String() == entry.SourceDigest {
+					return nil, "skip synchronization because source digest matches cache", nil
+				}
+			}
+		}
+	}
+
+	if err := imageSource.EnsureOpen(); err != nil {
+		return nil, "", fmt.Errorf("open %s image source error: %w", u.source.String(), err)
+	}
+
+	imageDestination, err := sync.NewImageDestination(ctx, u.destination.GetRegistry(), u.destination.GetRepo(),
+		u.destination.GetTagOrDigest(), u.destinationAuth.Username, u.destinationAuth.Password, u.destinationAuth.Insecure, u.blobCache)
+	if err != nil {
+		_ = imageSource.Close()
+		return nil, "", fmt.Errorf("generate %s image destination error: %w", u.destination.String(), err)
+	}
+
+	tasks, msg, err := u.generateSyncTasks(imageSource, imageDestination, cacheKey)
+	if err != nil || len(tasks) == 0 {
+		_ = imageSource.Close()
+		_ = imageDestination.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to generate manifest/blob tasks: %w", err)
+		}
+		return nil, msg, nil
 	}
 
 	return tasks, msg, nil
@@ -68,12 +136,10 @@ func (u *URLTask) GetPrimary() Task {
 }
 
 func (u *URLTask) Runnable() bool {
-	// always runnable
 	return true
 }
 
 func (u *URLTask) ReleaseOnce() bool {
-	// do nothing
 	return true
 }
 
@@ -93,90 +159,111 @@ func (u *URLTask) Type() Type {
 	return URLType
 }
 
-// generateSyncTasks generates blob/manifest tasks.
+// generateSyncTasks generates blob/manifest tasks recursively.
 func (u *URLTask) generateSyncTasks(source *sync.ImageSource, destination *sync.ImageDestination,
-	osFilterList, archFilterList []string) ([]Task, string, error) {
-	var results []Task
-	var resultMsg string
-
-	// get manifest from source
+	cacheKey string) ([]Task, string, error) {
 	manifestBytes, manifestType, err := source.GetManifest()
 	if err != nil {
-		return nil, resultMsg, fmt.Errorf("failed to get manifest: %v", err)
+		return nil, "", fmt.Errorf("failed to get manifest: %w", err)
 	}
 
-	destManifestObj, destManifestBytes, subManifestInfoSlice, err := sync.GenerateManifestObj(manifestBytes,
-		manifestType, osFilterList, archFilterList, source, nil)
+	rootNode, err := sync.GenerateManifestTree(manifestBytes, manifestType,
+		u.osFilterList, u.archFilterList, u.attestationMode, source, false)
 	if err != nil {
-		return nil, resultMsg, fmt.Errorf(" failed to get manifest info: %v", err)
+		return nil, "", fmt.Errorf("failed to get manifest info: %w", err)
 	}
 
-	if destManifestObj == nil {
-		resultMsg = "skip synchronization because no manifest fits platform filters"
-		return nil, resultMsg, nil
+	if rootNode == nil {
+		return nil, "skip synchronization because no manifest fits platform filters", nil
 	}
 
-	if changed := destination.CheckManifestChanged(destManifestBytes, nil); !u.forceUpdate && !changed {
-		// do nothing if image is unchanged
-		resultMsg = "skip synchronization because destination image exists"
-		return nil, resultMsg, nil
+	srcDigest := digest.FromBytes(manifestBytes).String()
+	dstDigest := digest.FromBytes(rootNode.Bytes).String()
+
+	if !u.forceUpdate && !destination.CheckManifestChanged(rootNode.Bytes, nil) {
+		if u.syncCache != nil {
+			u.syncCache.Set(cacheKey, cache.Entry{
+				SourceDigest: srcDigest,
+				DestDigest:   dstDigest,
+				MediaType:    manifestType,
+				SyncedAt:     time.Now().UTC(),
+			})
+		}
+		return nil, "skip synchronization because destination image exists", nil
 	}
 
-	destManifestTask := NewManifestTask(nil,
-		source, destination, nil, destManifestBytes, nil)
+	rootTask := NewManifestTask(nil, source, destination, nil, rootNode.Bytes, nil)
+	rootTask.onComplete = func() {
+		if u.syncCache != nil {
+			u.syncCache.Set(cacheKey, cache.Entry{
+				SourceDigest: srcDigest,
+				DestDigest:   dstDigest,
+				MediaType:    manifestType,
+				SyncedAt:     time.Now().UTC(),
+			})
+		}
+		_ = source.Close()
+		_ = destination.Close()
+	}
 
-	if len(subManifestInfoSlice) == 0 {
-		// non-list type image
-		blobInfos, err := source.GetBlobInfos(destManifestObj.(manifest.Manifest))
+	var ignoredSubManifests []string
+	leafTasks, err := u.buildSubtasksForNode(rootNode, rootTask, source, destination, &ignoredSubManifests)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var resultMsg string
+	if len(ignoredSubManifests) > 0 {
+		resultMsg = fmt.Sprintf("%v sub manifests in the list are ignored: %v", len(ignoredSubManifests),
+			strings.Join(ignoredSubManifests, ", "))
+	}
+
+	return leafTasks, resultMsg, nil
+}
+
+func (u *URLTask) buildSubtasksForNode(node *sync.ManifestInfo, currentTask *ManifestTask,
+	source *sync.ImageSource, destination *sync.ImageDestination, ignoredSubManifests *[]string) ([]Task, error) {
+	if !node.IsList {
+		blobItems, err := source.GetBlobInfos(node.Obj)
 		if err != nil {
-			return nil, resultMsg, fmt.Errorf("failed to get blob infos: %v", err)
+			return nil, fmt.Errorf("failed to get blob infos: %w", err)
 		}
 
-		destManifestTask.counter = concurrent.NewCounter(len(blobInfos), len(blobInfos))
-
-		for _, info := range blobInfos {
-			// only append blob tasks
-			results = append(results, NewBlobTask(destManifestTask, info))
-		}
-	} else {
-		// list type image
-		var noExistSubManifestCounter int
-		var ignoredManifestDigests []string
-
-		for _, mfstInfo := range subManifestInfoSlice {
-			if changed := destination.CheckManifestChanged(mfstInfo.Bytes, mfstInfo.Digest); !u.forceUpdate && !changed {
-				// do nothing if manifest is unchanged
-				ignoredManifestDigests = append(ignoredManifestDigests, mfstInfo.Digest.String())
-				continue
-			}
-
-			noExistSubManifestCounter++
-
-			blobInfos, err := source.GetBlobInfos(mfstInfo.Obj)
-			if err != nil {
-				return nil, resultMsg, fmt.Errorf("failed to get blob infos for manifest %s: %v", mfstInfo.Digest, err)
-			}
-
-			subManifestTask := NewManifestTask(destManifestTask, source, destination,
-				concurrent.NewCounter(len(blobInfos), len(blobInfos)), mfstInfo.Bytes, mfstInfo.Digest)
-
-			for _, info := range blobInfos {
-				// only append blob tasks
-				results = append(results, NewBlobTask(subManifestTask, info))
-			}
-		}
-		destManifestTask.counter = concurrent.NewCounter(noExistSubManifestCounter, noExistSubManifestCounter)
-
-		if noExistSubManifestCounter == 0 {
-			// all the sub manifests are exist in destination
-			results = append(results, destManifestTask)
+		currentTask.counter = concurrent.NewCounter(len(blobItems), len(blobItems))
+		if len(blobItems) == 0 {
+			return []Task{currentTask}, nil
 		}
 
-		if len(ignoredManifestDigests) != 0 {
-			resultMsg = fmt.Sprintf("%v sub manifests in the list are ignored: %v", len(ignoredManifestDigests),
-				strings.Join(ignoredManifestDigests, ", "))
+		tasks := make([]Task, 0, len(blobItems))
+		for _, item := range blobItems {
+			tasks = append(tasks, NewBlobTask(currentTask, item.Info, item.IsConfig, u.blobDedup, u.blobSem))
 		}
+		return tasks, nil
 	}
 
-	return results, resultMsg, nil
+	var leafTasks []Task
+	neededChildren := 0
+
+	for _, child := range node.Children {
+		if child.Digest != nil && !u.forceUpdate && !destination.CheckManifestChanged(child.Bytes, child.Digest) {
+			*ignoredSubManifests = append(*ignoredSubManifests, child.Digest.String())
+			continue
+		}
+
+		neededChildren++
+		childTask := NewManifestTask(currentTask, source, destination, nil, child.Bytes, child.Digest)
+		childLeaves, err := u.buildSubtasksForNode(child, childTask, source, destination, ignoredSubManifests)
+		if err != nil {
+			return nil, err
+		}
+		leafTasks = append(leafTasks, childLeaves...)
+	}
+
+	currentTask.counter = concurrent.NewCounter(neededChildren, neededChildren)
+	if neededChildren == 0 {
+		// All sub-manifests already exist at destination; push the top-level list/index directly.
+		return []Task{currentTask}, nil
+	}
+
+	return leafTasks, nil
 }

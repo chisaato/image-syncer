@@ -7,17 +7,25 @@ import (
 	"strings"
 
 	"github.com/AliyunContainerService/image-syncer/pkg/utils"
-	"github.com/containers/image/v5/docker"
-	"github.com/containers/image/v5/manifest"
-	"github.com/containers/image/v5/types"
+	"github.com/opencontainers/go-digest"
+	"go.podman.io/image/v5/docker"
+	"go.podman.io/image/v5/manifest"
+	"go.podman.io/image/v5/types"
 )
+
+// BlobItem pairs a BlobInfo with whether it is a manifest config blob.
+type BlobItem struct {
+	Info     types.BlobInfo
+	IsConfig bool
+}
 
 // ImageSource is a reference to a remote image need to be pulled.
 type ImageSource struct {
-	ref    types.ImageReference
-	source types.ImageSource
-	ctx    context.Context
-	sysctx *types.SystemContext
+	ref       types.ImageReference
+	source    types.ImageSource
+	ctx       context.Context
+	sysctx    *types.SystemContext
+	blobCache types.BlobInfoCache
 
 	// source image description
 	registry    string
@@ -25,13 +33,37 @@ type ImageSource struct {
 	tagOrDigest string
 }
 
-// NewImageSource generates a PullTask by repository, the repository string must include tag or digest, or it can only be used
-// to list tags.
+// NewImageSource creates and opens an ImageSource (when tagOrDigest is non-empty).
 // If username or password is empty, access to repository will be anonymous.
-// A repository string is the rest part of the images url except tag digest and registry
-func NewImageSource(registry, repository, tagOrDigest, username, password string, insecure bool) (*ImageSource, error) {
+func NewImageSource(ctx context.Context, registry, repository, tagOrDigest, username, password string,
+	insecure bool, blobCache types.BlobInfoCache) (*ImageSource, error) {
+	src, err := NewLazyImageSource(ctx, registry, repository, tagOrDigest, username, password, insecure, blobCache)
+	if err != nil {
+		return nil, err
+	}
+
+	if tagOrDigest != "" {
+		if err := src.EnsureOpen(); err != nil {
+			return nil, err
+		}
+	}
+
+	return src, nil
+}
+
+// NewLazyImageSource creates an ImageSource without immediately opening a remote ImageSource session.
+// Call EnsureOpen before fetching manifests or blobs; GetManifestDigest works without opening.
+func NewLazyImageSource(ctx context.Context, registry, repository, tagOrDigest, username, password string,
+	insecure bool, blobCache types.BlobInfoCache) (*ImageSource, error) {
 	if strings.Contains(repository, ":") {
 		return nil, fmt.Errorf("repository string should not include ':'")
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if blobCache == nil {
+		blobCache = NoCache
 	}
 
 	srcRef, err := docker.ParseReference("//" + registry + "/" + repository + utils.AttachConnectorToTagOrDigest(tagOrDigest))
@@ -41,7 +73,7 @@ func NewImageSource(registry, repository, tagOrDigest, username, password string
 
 	var sysctx *types.SystemContext
 	if insecure {
-		// destination registry is http service
+		// source registry is http or self-signed tls service
 		sysctx = &types.SystemContext{
 			DockerInsecureSkipTLSVerify: types.OptionalBoolTrue,
 		}
@@ -49,7 +81,7 @@ func NewImageSource(registry, repository, tagOrDigest, username, password string
 		sysctx = &types.SystemContext{}
 	}
 
-	ctx := context.WithValue(context.Background(), utils.CTXKey("ImageSource"), repository)
+	ctx = context.WithValue(ctx, utils.CTXKey("ImageSource"), repository)
 	if username != "" && password != "" {
 		sysctx.DockerAuthConfig = &types.DockerAuthConfig{
 			Username: username,
@@ -57,77 +89,114 @@ func NewImageSource(registry, repository, tagOrDigest, username, password string
 		}
 	}
 
-	var source types.ImageSource
-	if tagOrDigest != "" {
-		// if tagOrDigest is empty, will attach to the "latest" tag, and will get an error if "latest" is not exist
-		source, err = srcRef.NewImageSource(ctx, sysctx)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	return &ImageSource{
 		ref:         srcRef,
-		source:      source,
 		ctx:         ctx,
 		sysctx:      sysctx,
+		blobCache:   blobCache,
 		registry:    registry,
 		repository:  repository,
 		tagOrDigest: tagOrDigest,
 	}, nil
 }
 
-// GetManifest get manifest file from source image
+// EnsureOpen opens the underlying types.ImageSource if it has not been opened yet.
+func (i *ImageSource) EnsureOpen() error {
+	if i.source != nil {
+		return nil
+	}
+	if i.tagOrDigest == "" {
+		return fmt.Errorf("cannot open image source without specified tag or digest")
+	}
+
+	source, err := i.ref.NewImageSource(i.ctx, i.sysctx)
+	if err != nil {
+		return err
+	}
+	i.source = source
+	return nil
+}
+
+// GetManifestDigest issues a lightweight HEAD request to obtain the top-level manifest digest.
+func (i *ImageSource) GetManifestDigest() (digest.Digest, error) {
+	if i.tagOrDigest == "" {
+		return "", fmt.Errorf("cannot get manifest digest without specified tag or digest")
+	}
+	return docker.GetDigest(i.ctx, i.sysctx, i.ref)
+}
+
+// GetManifest gets the top-level manifest file from source image.
 func (i *ImageSource) GetManifest() ([]byte, string, error) {
-	if i.source == nil {
-		return nil, "", fmt.Errorf("cannot get manifest file without specified a tag or digest")
+	if err := i.EnsureOpen(); err != nil {
+		return nil, "", fmt.Errorf("cannot get manifest file: %w", err)
 	}
 	return i.source.GetManifest(i.ctx, nil)
 }
 
-// GetBlobInfos get blob infos from non-list type manifests.
-func (i *ImageSource) GetBlobInfos(manifestObjSlice ...manifest.Manifest) ([]types.BlobInfo, error) {
-	if i.source == nil {
-		return nil, fmt.Errorf("cannot get blobs without specified a tag or digest")
+// GetManifestByDigest gets a specific manifest (e.g. a sub-manifest in a list/index) by digest.
+func (i *ImageSource) GetManifestByDigest(d *digest.Digest) ([]byte, string, error) {
+	if err := i.EnsureOpen(); err != nil {
+		return nil, "", fmt.Errorf("cannot get manifest file: %w", err)
+	}
+	return i.source.GetManifest(i.ctx, d)
+}
+
+// GetBlobInfos gets blob infos (layers and config) from non-list type manifests.
+func (i *ImageSource) GetBlobInfos(manifestObjSlice ...manifest.Manifest) ([]BlobItem, error) {
+	if err := i.EnsureOpen(); err != nil {
+		return nil, fmt.Errorf("cannot get blobs: %w", err)
 	}
 
-	var srcBlobs []types.BlobInfo
+	var srcBlobs []BlobItem
 	for _, manifestObj := range manifestObjSlice {
 		blobInfos := manifestObj.LayerInfos()
 		for _, l := range blobInfos {
-			srcBlobs = append(srcBlobs, l.BlobInfo)
+			srcBlobs = append(srcBlobs, BlobItem{Info: l.BlobInfo, IsConfig: false})
 		}
 		// append config blob info
 		configBlob := manifestObj.ConfigInfo()
 		if configBlob.Digest != "" {
-			srcBlobs = append(srcBlobs, configBlob)
+			srcBlobs = append(srcBlobs, BlobItem{Info: configBlob, IsConfig: true})
 		}
 	}
 
 	return srcBlobs, nil
 }
 
-// GetABlob gets a blob from remote image
+// GetABlob gets a blob from remote image.
 func (i *ImageSource) GetABlob(blobInfo types.BlobInfo) (io.ReadCloser, int64, error) {
-	return i.source.GetBlob(i.ctx, types.BlobInfo{Digest: blobInfo.Digest, URLs: blobInfo.URLs, Size: -1}, NoCache)
+	if err := i.EnsureOpen(); err != nil {
+		return nil, 0, err
+	}
+	return i.source.GetBlob(i.ctx, types.BlobInfo{
+		Digest:    blobInfo.Digest,
+		URLs:      blobInfo.URLs,
+		MediaType: blobInfo.MediaType,
+		Size:      -1,
+	}, i.blobCache)
 }
 
-// Close an ImageSource
+// Close closes an ImageSource safely.
 func (i *ImageSource) Close() error {
-	return i.source.Close()
+	if i == nil || i.source == nil {
+		return nil
+	}
+	err := i.source.Close()
+	i.source = nil
+	return err
 }
 
-// GetRegistry returns the registry of a ImageSource
+// GetRegistry returns the registry of an ImageSource.
 func (i *ImageSource) GetRegistry() string {
 	return i.registry
 }
 
-// GetRepository returns the repository of a ImageSource
+// GetRepository returns the repository of an ImageSource.
 func (i *ImageSource) GetRepository() string {
 	return i.repository
 }
 
-// GetTagOrDigest returns the tag or digest a ImageSource
+// GetTagOrDigest returns the tag or digest of an ImageSource.
 func (i *ImageSource) GetTagOrDigest() string {
 	return i.tagOrDigest
 }
@@ -136,8 +205,8 @@ func (i *ImageSource) String() string {
 	return i.registry + "/" + i.repository + utils.AttachConnectorToTagOrDigest(i.tagOrDigest)
 }
 
-// GetSourceRepoTags gets all the tags of a repository which ImageSource belongs to
+// GetSourceRepoTags gets all the tags of a repository which ImageSource belongs to.
 func (i *ImageSource) GetSourceRepoTags() ([]string, error) {
-	// this function still works out even the tagOrDigest is empty
+	// this function works even when tagOrDigest is empty
 	return docker.GetRepositoryTags(i.ctx, i.sysctx, i.ref)
 }
