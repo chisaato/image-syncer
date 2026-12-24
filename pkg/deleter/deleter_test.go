@@ -82,6 +82,116 @@ func TestTencentTCRPersonalDeleterAPIError(t *testing.T) {
 	}
 }
 
+func TestTencentTCRPersonalDeleterRateLimitRetry(t *testing.T) {
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "application/json")
+		if attempts <= 2 {
+			_, _ = w.Write([]byte(`{"Response":{"Error":{"Code":"RequestLimitExceeded","Message":"exceeds frequency limit 20"},"RequestId":"req-limit"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"Response":{"RequestId":"req-ok"}}`))
+	}))
+	defer srv.Close()
+
+	del, err := New(tcrDriverName, Config{
+		Extra: map[string]string{
+			"secret_id":  "AKID",
+			"secret_key": "KEY",
+			"endpoint":   srv.URL,
+			"qps":        "0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	var sleeps []time.Duration
+	td := del.(*tencentTCRPersonalDeleter)
+	td.baseBackoff = 100 * time.Millisecond
+	td.sleepFunc = func(_ context.Context, d time.Duration) error {
+		sleeps = append(sleeps, d)
+		return nil
+	}
+
+	if err := del.DeleteTag(context.Background(), "ccr.ccs.tencentyun.com", "pterodactyl/yolks", "old_tag"); err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts)
+	}
+	if len(sleeps) != 2 || sleeps[0] != 100*time.Millisecond || sleeps[1] != 200*time.Millisecond {
+		t.Fatalf("unexpected backoff durations: %v", sleeps)
+	}
+}
+
+func TestTencentTCRPersonalDeleterNonRetryableNoRetry(t *testing.T) {
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		_, _ = w.Write([]byte(`{"Response":{"Error":{"Code":"ResourceNotFound.ErrNoRepo","Message":"repo not exist"},"RequestId":"req-norepo"}}`))
+	}))
+	defer srv.Close()
+
+	del, err := New(tcrDriverName, Config{
+		Extra: map[string]string{
+			"secret_id":  "AKID",
+			"secret_key": "KEY",
+			"endpoint":   srv.URL,
+			"qps":        "0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	err = del.DeleteTag(context.Background(), "ccr.ccs.tencentyun.com", "pterodactyl/missing", "tag1")
+	if err == nil || !strings.Contains(err.Error(), "ResourceNotFound.ErrNoRepo") {
+		t.Fatalf("expected ErrNoRepo, got %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected non-retryable error to stop after 1 attempt, got %d", attempts)
+	}
+}
+
+func TestTencentTCRPersonalDeleterPacing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"Response":{"RequestId":"req-ok"}}`))
+	}))
+	defer srv.Close()
+
+	del, err := New(tcrDriverName, Config{
+		Extra: map[string]string{
+			"secret_id":  "AKID",
+			"secret_key": "KEY",
+			"endpoint":   srv.URL,
+			"qps":        "10",
+		},
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	baseTime := time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC)
+	var waits []time.Duration
+	td := del.(*tencentTCRPersonalDeleter)
+	td.nowFunc = func() time.Time { return baseTime }
+	td.sleepFunc = func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	}
+
+	for i := 0; i < 3; i++ {
+		if err := del.DeleteTag(context.Background(), "ccr.ccs.tencentyun.com", "pterodactyl/yolks", "t"); err != nil {
+			t.Fatalf("DeleteTag #%d failed: %v", i, err)
+		}
+	}
+	if len(waits) != 2 || waits[0] != 100*time.Millisecond || waits[1] != 200*time.Millisecond {
+		t.Fatalf("unexpected pacing waits: %v", waits)
+	}
+}
+
 func TestDriverRegistryDefaultsAndUnknown(t *testing.T) {
 	d, err := New("", Config{})
 	if err != nil || d.Name() != DefaultDriverName {
