@@ -9,12 +9,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
 	"github.com/spf13/cobra"
 )
 
 type pluginAuthEntry struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username      string            `json:"username"`
+	Password      string            `json:"password"`
+	Deleter       string            `json:"deleter,omitempty"`
+	DeleterConfig map[string]string `json:"deleter_config,omitempty"`
 }
 
 func firstNonEmptyEnv(keys ...string) string {
@@ -132,15 +135,21 @@ func applyPluginEnv(cmd *cobra.Command) (func(), error) {
 		}
 	}
 
-	// 解析 Plugin 镜像映射：支持 PLUGIN_IMAGES (JSON object) 或 PLUGIN_SRC + PLUGIN_DST。
+	// 解析 Plugin 镜像映射：支持 PLUGIN_IMAGES (JSON object，兼容 string/array/rule object) 或 PLUGIN_SRC + PLUGIN_DST。
 	rawImages := firstNonEmptyEnv("PLUGIN_IMAGES")
 	rawSrc := firstNonEmptyEnv("PLUGIN_SRC")
 	rawDst := firstNonEmptyEnv("PLUGIN_DST")
 	hasPluginImages := rawImages != "" || rawSrc != "" || rawDst != ""
 
-	var imageMap map[string]string
+	if !cmd.Flags().Changed("dry-run") {
+		if rawDry := strings.ToLower(firstNonEmptyEnv("PLUGIN_DRY_RUN", "SYNCER_DRY_RUN")); rawDry == "true" || rawDry == "1" {
+			dryRun = true
+		}
+	}
+
+	var imageMap map[string]interface{}
 	if hasPluginImages && !cmd.Flags().Changed("images") && !cmd.Flags().Changed("config") {
-		imageMap = make(map[string]string)
+		imageMap = make(map[string]interface{})
 		if rawImages != "" {
 			if err := json.Unmarshal([]byte(rawImages), &imageMap); err != nil {
 				return noop, fmt.Errorf("invalid PLUGIN_IMAGES JSON object: %w", err)
@@ -152,13 +161,8 @@ func applyPluginEnv(cmd *cobra.Command) (func(), error) {
 			}
 			imageMap[rawSrc] = rawDst
 		}
-		if len(imageMap) == 0 {
-			return noop, fmt.Errorf("no image mappings provided in PLUGIN_IMAGES / PLUGIN_SRC")
-		}
-		for src, dst := range imageMap {
-			if strings.TrimSpace(src) == "" || strings.TrimSpace(dst) == "" {
-				return noop, fmt.Errorf("empty source or destination image in PLUGIN_IMAGES")
-			}
+		if _, err := types.ParseSyncRules(imageMap); err != nil {
+			return noop, fmt.Errorf("invalid PLUGIN_IMAGES rules: %w", err)
 		}
 	}
 
@@ -182,7 +186,36 @@ func applyPluginEnv(cmd *cobra.Command) (func(), error) {
 			u := firstNonEmptyEnv(reg.userEnvs...)
 			p := firstNonEmptyEnv(reg.passEnvs...)
 			if u != "" && p != "" {
-				authMap[reg.host] = pluginAuthEntry{Username: u, Password: p}
+				entry := authMap[reg.host]
+				entry.Username = u
+				entry.Password = p
+				authMap[reg.host] = entry
+			}
+		}
+		// 若配置了可插拔删除驱动（例如 PLUGIN_TKE_DELETER 或 PLUGIN_TKE_SECRET_ID/KEY），附加到对应 auth 条目。
+		if entry, ok := authMap["ccr.ccs.tencentyun.com"]; ok {
+			delDriver := firstNonEmptyEnv("PLUGIN_TKE_DELETER")
+			secretID := firstNonEmptyEnv("PLUGIN_TKE_SECRET_ID", "TENCENTCLOUD_SECRET_ID")
+			secretKey := firstNonEmptyEnv("PLUGIN_TKE_SECRET_KEY", "TENCENTCLOUD_SECRET_KEY")
+			region := firstNonEmptyEnv("PLUGIN_TKE_REGION", "TENCENTCLOUD_REGION")
+			if delDriver != "" || (secretID != "" && secretKey != "") {
+				if delDriver == "" {
+					delDriver = "tencent-tcr-personal"
+				}
+				entry.Deleter = delDriver
+				if entry.DeleterConfig == nil {
+					entry.DeleterConfig = make(map[string]string)
+				}
+				if secretID != "" {
+					entry.DeleterConfig["secret_id"] = secretID
+				}
+				if secretKey != "" {
+					entry.DeleterConfig["secret_key"] = secretKey
+				}
+				if region != "" {
+					entry.DeleterConfig["region"] = region
+				}
+				authMap["ccr.ccs.tencentyun.com"] = entry
 			}
 		}
 	}

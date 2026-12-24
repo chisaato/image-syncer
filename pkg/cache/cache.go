@@ -129,6 +129,27 @@ func (c *SyncCache) Set(key string, entry Entry) {
 	c.dirty = true
 }
 
+// DeleteByDestination removes all cache entries whose destination URL matches dstURL.
+func (c *SyncCache) DeleteByDestination(dstURL string) int {
+	if c == nil || dstURL == "" {
+		return 0
+	}
+	needle := "->" + dstURL + "|"
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	removed := 0
+	for k := range c.entries {
+		if strings.Contains(k, needle) {
+			delete(c.entries, k)
+			removed++
+		}
+	}
+	if removed > 0 {
+		c.dirty = true
+	}
+	return removed
+}
+
 // Len returns the number of entries in the cache.
 func (c *SyncCache) Len() int {
 	if c == nil {

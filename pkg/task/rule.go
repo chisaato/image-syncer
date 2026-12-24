@@ -21,6 +21,7 @@ type RuleTask struct {
 	attestationMode              sync.AttestationMode
 
 	getAuthFunc func(repository string) types.Auth
+	tagMatcher  func(tag string) bool
 
 	forceUpdate bool
 
@@ -40,6 +41,7 @@ type RuleOptions struct {
 	ArchFilterList  []string
 	AttestationMode sync.AttestationMode
 	GetAuthFunc     func(repository string) types.Auth
+	TagMatcher      func(tag string) bool
 	ForceUpdate     bool
 	BlobCache       imgtypes.BlobInfoCache
 	BlobDedup       *sync.BlobDeduplicator
@@ -63,6 +65,7 @@ func NewRuleTask(source, destination string, opts RuleOptions) (*RuleTask, error
 		source:          source,
 		destination:     destination,
 		getAuthFunc:     opts.GetAuthFunc,
+		tagMatcher:      opts.TagMatcher,
 		osFilterList:    opts.OSFilterList,
 		archFilterList:  opts.ArchFilterList,
 		attestationMode: opts.AttestationMode,
@@ -172,7 +175,20 @@ func (r *RuleTask) listAllTags(ctx context.Context, sourceRegistry, sourceReposi
 	imageSource.SetRegistriesConf(r.transfer.RegistriesConf, r.transfer.RegistriesConfDir)
 	defer imageSource.Close()
 
-	return imageSource.GetSourceRepoTags()
+	tags, err := imageSource.GetSourceRepoTags()
+	if err != nil {
+		return nil, err
+	}
+	if r.tagMatcher == nil {
+		return tags, nil
+	}
+	filtered := make([]string, 0, len(tags))
+	for _, t := range tags {
+		if r.tagMatcher(t) {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered, nil
 }
 
 func checkSourceAndDestinationURLs(sourceURLs, destinationURLs []*utils.RepoURL) error {

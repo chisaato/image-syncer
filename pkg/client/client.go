@@ -58,6 +58,7 @@ type Options struct {
 	RegistriesConfDir  string
 	ForceUpdate        bool
 	DisableExpandEnv   bool
+	DryRun             bool
 }
 
 // Client describes a synchronization client.
@@ -80,6 +81,7 @@ type Client struct {
 	logger     *logrus.Logger
 
 	forceUpdate     bool
+	dryRun          bool
 	attestationMode sync.AttestationMode
 
 	blobCache  imgtypes.BlobInfoCache
@@ -217,6 +219,7 @@ func NewSyncClient(opts Options) (*Client, error) {
 		logger:     logger,
 
 		forceUpdate:     opts.ForceUpdate,
+		dryRun:          opts.DryRun,
 		attestationMode: attMode,
 
 		blobCache:  sync.NewBlobInfoCache(),
@@ -258,40 +261,52 @@ func (c *Client) Run(ctx context.Context) error {
 		go c.runHeartbeat(hbCtx)
 	}
 
-	imageList, err := types.NewImageList(c.config.ImageList)
+	rules, err := types.ParseSyncRules(c.config.ImageList)
 	if err != nil {
-		return fmt.Errorf("failed to get image list: %v", err)
+		return fmt.Errorf("failed to parse image rules: %v", err)
 	}
 
-	for source, destList := range imageList {
-		for _, dest := range destList {
-			ruleTask, err := task.NewRuleTask(source, dest, task.RuleOptions{
-				OSFilterList:    c.config.osFilterList,
-				ArchFilterList:  c.config.archFilterList,
-				AttestationMode: c.attestationMode,
-				GetAuthFunc: func(repository string) types.Auth {
-					auth, exist := c.config.GetAuth(repository)
-					if !exist {
-						c.logger.Infof("Auth information not found for %v, access will be anonymous.", repository)
-					}
-					return auth
-				},
-				ForceUpdate: c.forceUpdate,
-				BlobCache:   c.blobCache,
-				BlobDedup:   c.blobDedup,
-				BlobSem:     c.blobSem,
-				Transfer:    c.transferOpts,
-				SyncCache:   c.syncCache,
-				CacheMode:   c.cacheMode,
-				CacheTTL:    c.cacheTTL,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to generate rule task for %s -> %s: %v", source, dest, err)
-			}
+	if err := c.runPruneAndDryRun(ctx, rules); err != nil {
+		return fmt.Errorf("prune phase failed: %v", err)
+	}
+	if c.dryRun {
+		c.logger.Infof("Dry-run completed (cost=%s), no images were pruned or synchronized.", time.Since(start).Round(time.Millisecond))
+		return nil
+	}
 
-			c.scheduler.pushBack(ruleTask)
-			c.taskCounter.IncreaseTotal()
+	for _, rule := range rules {
+		r := rule
+		var matcher func(string) bool
+		if len(r.Include) > 0 || len(r.Exclude) > 0 {
+			matcher = r.MatchTag
 		}
+		ruleTask, err := task.NewRuleTask(r.Source, r.Target, task.RuleOptions{
+			OSFilterList:    c.config.osFilterList,
+			ArchFilterList:  c.config.archFilterList,
+			AttestationMode: c.attestationMode,
+			GetAuthFunc: func(repository string) types.Auth {
+				auth, exist := c.config.GetAuth(repository)
+				if !exist {
+					c.logger.Infof("Auth information not found for %v, access will be anonymous.", repository)
+				}
+				return auth
+			},
+			TagMatcher:  matcher,
+			ForceUpdate: c.forceUpdate,
+			BlobCache:   c.blobCache,
+			BlobDedup:   c.blobDedup,
+			BlobSem:     c.blobSem,
+			Transfer:    c.transferOpts,
+			SyncCache:   c.syncCache,
+			CacheMode:   c.cacheMode,
+			CacheTTL:    c.cacheTTL,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to generate rule task for %s -> %s: %v", r.Source, r.Target, err)
+		}
+
+		c.scheduler.pushBack(ruleTask)
+		c.taskCounter.IncreaseTotal()
 	}
 
 	routinePool, err := ants.NewPoolWithFunc(c.routineNum, func(i interface{}) {

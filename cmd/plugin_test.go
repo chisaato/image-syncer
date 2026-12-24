@@ -18,6 +18,7 @@ func resetCmdVarsForTest() {
 	procNum, blobProcNum, pullThreads, retries, uploadRetries = 5, 2, 1, 2, 3
 	cacheTTL = 0
 	disableExpandEnv = false
+	dryRun = false
 }
 
 func newTestCmd() *cobra.Command {
@@ -47,6 +48,7 @@ func newTestCmd() *cobra.Command {
 	c.Flags().DurationVar(&blobTimeout, "blob-timeout", 0, "")
 	c.Flags().DurationVar(&metaTimeout, "meta-timeout", 60*time.Second, "")
 	c.Flags().BoolVar(&disableExpandEnv, "disable-expand-env", false, "")
+	c.Flags().BoolVar(&dryRun, "dry-run", false, "")
 	return c
 }
 

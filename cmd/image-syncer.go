@@ -30,7 +30,7 @@ var (
 
 	osFilterList, archFilterList []string
 
-	forceUpdate, disableExpandEnv bool
+	forceUpdate, disableExpandEnv, dryRun bool
 )
 
 func parseByteSize(flagName, raw string) (int64, error) {
@@ -113,6 +113,7 @@ var RootCmd = &cobra.Command{
 			RegistriesConfDir:  registriesConfDir,
 			ForceUpdate:        forceUpdate,
 			DisableExpandEnv:   disableExpandEnv,
+			DryRun:             dryRun,
 		})
 		if err != nil {
 			return fmt.Errorf("init sync client error: %v", err)
@@ -156,6 +157,7 @@ func init() {
 	RootCmd.PersistentFlags().StringVar(&registriesConf, "registries-conf", "", "path to a Podman-compatible registries.conf file for source mirror routing")
 	RootCmd.PersistentFlags().StringVar(&registriesConfDir, "registries-conf-dir", "", "path to a Podman-compatible registries.conf.d directory for source mirror routing")
 	RootCmd.PersistentFlags().BoolVar(&forceUpdate, "force", false, "force update manifest whether the destination manifest exists")
+	RootCmd.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "preview planned prune and sync actions without modifying any registry")
 	RootCmd.PersistentFlags().BoolVar(&disableExpandEnv, "disable-expand-env", false, "disable environment variable expansion in auth username/password")
 	RootCmd.PersistentFlags().StringVar(&successImagesFile, "output-success-images", "", "output success images in a new file")
 	RootCmd.PersistentFlags().StringVar(&outputImagesFormat, "output-images-format", "yaml", "success images output format, json or yaml")

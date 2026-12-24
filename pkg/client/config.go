@@ -124,14 +124,20 @@ func expandEnv(authMap map[string]types.Auth) map[string]types.Auth {
 	result := make(map[string]types.Auth, len(authMap))
 
 	for registry, auth := range authMap {
-		pwd := os.ExpandEnv(auth.Password)
-		name := os.ExpandEnv(auth.Username)
-		newAuth := types.Auth{
-			Username: name,
-			Password: pwd,
-			Insecure: auth.Insecure,
+		var expandedExtra map[string]string
+		if len(auth.DeleterConfig) > 0 {
+			expandedExtra = make(map[string]string, len(auth.DeleterConfig))
+			for k, v := range auth.DeleterConfig {
+				expandedExtra[k] = os.ExpandEnv(v)
+			}
 		}
-		result[registry] = newAuth
+		result[registry] = types.Auth{
+			Username:      os.ExpandEnv(auth.Username),
+			Password:      os.ExpandEnv(auth.Password),
+			Insecure:      auth.Insecure,
+			Deleter:       os.ExpandEnv(auth.Deleter),
+			DeleterConfig: expandedExtra,
+		}
 	}
 
 	return result
