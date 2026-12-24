@@ -42,15 +42,19 @@ func SetStage(ctx context.Context, stage string) {
 	}
 }
 
-// TransferOptions configures blob buffering, progress logging, timeouts, and upload retries.
+// TransferOptions configures blob buffering, progress logging, timeouts, chunked pull, mirrors, and upload retries.
 type TransferOptions struct {
-	BufferPool       *sync.BlobBufferPool
-	Logger           *logrus.Logger
-	ProgressInterval time.Duration
-	StallTimeout     time.Duration
-	BlobTimeout      time.Duration
-	MetaTimeout      time.Duration
-	UploadRetries    int
+	BufferPool        *sync.BlobBufferPool
+	Logger            *logrus.Logger
+	ProgressInterval  time.Duration
+	StallTimeout      time.Duration
+	BlobTimeout       time.Duration
+	MetaTimeout       time.Duration
+	UploadRetries     int
+	PullThreads       int
+	PullChunkSize     int64
+	RegistriesConf    string
+	RegistriesConfDir string
 }
 
 func withOptionalTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {

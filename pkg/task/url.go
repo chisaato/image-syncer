@@ -96,6 +96,7 @@ func (u *URLTask) Run(ctx context.Context) ([]Task, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("generate %s image source error: %w", u.source.String(), err)
 	}
+	imageSource.SetRegistriesConf(u.transfer.RegistriesConf, u.transfer.RegistriesConfDir)
 
 	// Fast path 2: Digest cache hit verifies source digest via a lightweight HEAD request
 	// without downloading manifests or opening the destination registry.

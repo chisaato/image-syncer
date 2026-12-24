@@ -31,6 +31,9 @@ type ImageSource struct {
 	registry    string
 	repository  string
 	tagOrDigest string
+	username    string
+	password    string
+	insecure    bool
 }
 
 // NewImageSource creates and opens an ImageSource (when tagOrDigest is non-empty).
@@ -97,7 +100,25 @@ func NewLazyImageSource(ctx context.Context, registry, repository, tagOrDigest, 
 		registry:    registry,
 		repository:  repository,
 		tagOrDigest: tagOrDigest,
+		username:    username,
+		password:    password,
+		insecure:    insecure,
 	}, nil
+}
+
+// SetRegistriesConf configures Podman-compatible registries.conf file and/or drop-in directory
+// on the underlying SystemContext so manifest pulls, single-stream pulls, and chunked pulls
+// honor [[registry.mirror]] rules. Must be called before EnsureOpen.
+func (i *ImageSource) SetRegistriesConf(confPath, confDir string) {
+	if i == nil || i.sysctx == nil {
+		return
+	}
+	if confPath != "" {
+		i.sysctx.SystemRegistriesConfPath = confPath
+	}
+	if confDir != "" {
+		i.sysctx.SystemRegistriesConfDirPath = confDir
+	}
 }
 
 // EnsureOpen opens the underlying types.ImageSource if it has not been opened yet.

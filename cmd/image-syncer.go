@@ -22,8 +22,9 @@ var (
 	logPath, logLevel, configFile, authFile, imagesFile, successImagesFile, outputImagesFormat string
 	attestationMode, cacheFile, cacheMode                                                      string
 	memBufferLimitStr, memBlobMaxStr, diskBufferLimitStr, tempDir                              string
+	pullChunkSizeStr, registriesConf, registriesConfDir                                        string
 
-	procNum, blobProcNum, retries, uploadRetries                                  int
+	procNum, blobProcNum, pullThreads, retries, uploadRetries                     int
 	cacheTTL, progressInterval, heartbeatInterval, stallTimeout, blobTimeout      time.Duration
 	metaTimeout                                                                   time.Duration
 
@@ -68,6 +69,10 @@ var RootCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		pullChunkSize, err := parseByteSize("--pull-chunk-size", pullChunkSizeStr)
+		if err != nil {
+			return err
+		}
 
 		syncClient, err := client.NewSyncClient(client.Options{
 			ConfigFile:         configFile,
@@ -96,6 +101,10 @@ var RootCmd = &cobra.Command{
 			MemBlobMax:         memBlobMax,
 			DiskBufferLimit:    diskLimit,
 			TempDir:            tempDir,
+			PullThreads:        pullThreads,
+			PullChunkSize:      pullChunkSize,
+			RegistriesConf:     registriesConf,
+			RegistriesConfDir:  registriesConfDir,
 			ForceUpdate:        forceUpdate,
 			DisableExpandEnv:   disableExpandEnv,
 		})
@@ -136,6 +145,10 @@ func init() {
 	RootCmd.PersistentFlags().StringVar(&memBlobMaxStr, "mem-blob-max", "64MiB", "max single blob size eligible for memory buffer")
 	RootCmd.PersistentFlags().StringVar(&diskBufferLimitStr, "disk-buffer-limit", "8GiB", "total disk budget for temporary blob files (0 disables disk buffer)")
 	RootCmd.PersistentFlags().StringVar(&tempDir, "temp-dir", "", "directory for temporary blob buffer files (default: OS temp dir)")
+	RootCmd.PersistentFlags().IntVar(&pullThreads, "pull-threads", 1, "concurrent HTTP/1.1 Range connections per blob download (1 disables chunked pull)")
+	RootCmd.PersistentFlags().StringVar(&pullChunkSizeStr, "pull-chunk-size", "8MiB", "chunk size for multi-threaded blob Range pulls")
+	RootCmd.PersistentFlags().StringVar(&registriesConf, "registries-conf", "", "path to a Podman-compatible registries.conf file for source mirror routing")
+	RootCmd.PersistentFlags().StringVar(&registriesConfDir, "registries-conf-dir", "", "path to a Podman-compatible registries.conf.d directory for source mirror routing")
 	RootCmd.PersistentFlags().BoolVar(&forceUpdate, "force", false, "force update manifest whether the destination manifest exists")
 	RootCmd.PersistentFlags().BoolVar(&disableExpandEnv, "disable-expand-env", false, "disable environment variable expansion in auth username/password")
 	RootCmd.PersistentFlags().StringVar(&successImagesFile, "output-success-images", "", "output success images in a new file")

@@ -8,6 +8,7 @@ import (
 	"os"
 	gosync "sync"
 
+	"github.com/opencontainers/go-digest"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -222,6 +223,122 @@ func (p *BlobBufferPool) AcquireAndFill(ctx context.Context, expectedSize int64,
 		filePath:  tmpPath,
 		releaseFn: release,
 	}, nil
+}
+
+// sliceWriterAt implements io.WriterAt on top of a pre-allocated byte slice.
+type sliceWriterAt struct {
+	buf []byte
+}
+
+func (s *sliceWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off+int64(len(p)) > int64(len(s.buf)) {
+		return 0, fmt.Errorf("writeAt out of bounds: offset=%d len=%d cap=%d", off, len(p), len(s.buf))
+	}
+	copy(s.buf[off:], p)
+	return len(p), nil
+}
+
+// AcquireTarget reserves memory or disk buffer budget for totalSize and returns an io.WriterAt
+// suitable for parallel chunked writes, along with a finalize() function returning the BufferedBlob
+// and an abort() function to clean up on failure.
+func (p *BlobBufferPool) AcquireTarget(ctx context.Context, totalSize int64) (
+	target io.WriterAt,
+	finalize func() *BufferedBlob,
+	abort func() error,
+	verifyDigest func() (digest.Digest, error),
+	err error,
+) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	useMem, weight, err := p.reserve(ctx, totalSize)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	release := func() {
+		if useMem {
+			p.memSem.Release(weight)
+		} else {
+			p.diskSem.Release(weight)
+		}
+	}
+
+	if useMem {
+		data := make([]byte, totalSize)
+		var released gosync.Once
+		abortFn := func() error {
+			released.Do(func() {
+				data = nil
+				release()
+			})
+			return nil
+		}
+		finalizeFn := func() *BufferedBlob {
+			return &BufferedBlob{
+				medium:    "mem",
+				size:      totalSize,
+				data:      data,
+				releaseFn: release,
+			}
+		}
+		verifyFn := func() (digest.Digest, error) {
+			return digest.FromBytes(data), nil
+		}
+		return &sliceWriterAt{buf: data}, finalizeFn, abortFn, verifyFn, nil
+	}
+
+	if p.tempDir != "" {
+		if err := os.MkdirAll(p.tempDir, 0o755); err != nil {
+			release()
+			return nil, nil, nil, nil, fmt.Errorf("create temp buffer dir %s: %w", p.tempDir, err)
+		}
+	}
+
+	tmpFile, err := os.CreateTemp(p.tempDir, "image-syncer-blob-*.tmp")
+	if err != nil {
+		release()
+		return nil, nil, nil, nil, fmt.Errorf("create temp blob file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+
+	if err := tmpFile.Truncate(totalSize); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		release()
+		return nil, nil, nil, nil, fmt.Errorf("preallocate temp blob file: %w", err)
+	}
+
+	var released gosync.Once
+	abortFn := func() error {
+		var rErr error
+		released.Do(func() {
+			rErr = tmpFile.Close()
+			if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) && rErr == nil {
+				rErr = rmErr
+			}
+			release()
+		})
+		return rErr
+	}
+	finalizeFn := func() *BufferedBlob {
+		return &BufferedBlob{
+			medium:    "disk",
+			size:      totalSize,
+			file:      tmpFile,
+			filePath:  tmpPath,
+			releaseFn: release,
+		}
+	}
+	verifyFn := func() (digest.Digest, error) {
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			return "", err
+		}
+		return digest.FromReader(tmpFile)
+	}
+
+	return tmpFile, finalizeFn, abortFn, verifyFn, nil
 }
 
 // reserve decides whether to use memory or disk and acquires the corresponding weighted quota.

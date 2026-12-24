@@ -11,6 +11,7 @@ import (
 
 	"github.com/AliyunContainerService/image-syncer/pkg/sync"
 	"github.com/docker/go-units"
+	"github.com/opencontainers/go-digest"
 	"go.podman.io/image/v5/types"
 )
 
@@ -116,56 +117,112 @@ func (b *BlobTask) syncBuffered(ctx context.Context, src *sync.ImageSource, dst 
 	dlCtx, dlCancel := withOptionalTimeout(ctx, b.transfer.BlobTimeout)
 	defer dlCancel()
 
-	var dlProgress *sync.ProgressReader
-	var srcCloser io.Closer
+	var bufBlob *sync.BufferedBlob
+	var err error
+	pullMode := "stream"
 
-	bufBlob, err := b.transfer.BufferPool.AcquireAndFill(
-		dlCtx,
-		b.info.Size,
-		func() (io.ReadCloser, int64, error) {
-			if waited := time.Since(dlStart); waited >= time.Second && b.transfer.Logger != nil {
-				b.transfer.Logger.Infof("Blob %s(%s) waited %s for buffer backpressure",
-					shortDig, units.HumanSize(float64(b.info.Size)), waited.Round(time.Millisecond))
-			}
-			dlStart = time.Now()
-			rc, sz, err := src.GetABlobWithContext(dlCtx, b.info)
-			if err == nil {
-				srcCloser = rc
-			}
-			return rc, sz, err
-		},
-		func(r io.Reader, totalHint int64) (io.Reader, func()) {
-			dlProgress = sync.NewProgressReader(dlCtx, r, sync.ProgressConfig{
-				Stage:            "download",
-				Label:            shortDig,
-				Total:            totalHint,
+	// Try multi-threaded HTTP/1.1 Range pull first when enabled.
+	if b.transfer.PullThreads > 1 {
+		var finalizeFn func() *sync.BufferedBlob
+		var verifyFn func() (digest.Digest, error)
+
+		_, chunkErr := src.PullBlobChunked(
+			dlCtx,
+			b.info,
+			sync.ChunkedPullOptions{
+				Threads:          b.transfer.PullThreads,
+				ChunkSize:        b.transfer.PullChunkSize,
 				ProgressInterval: b.transfer.ProgressInterval,
 				StallTimeout:     b.transfer.StallTimeout,
 				Logger:           b.transfer.Logger,
-				OnStall: func(_ *sync.StallError) {
-					dlCancel()
-					if srcCloser != nil {
-						_ = srcCloser.Close()
-					}
-				},
-			})
-			return dlProgress, dlProgress.Stop
-		},
-	)
-	if err != nil {
-		if dlProgress != nil {
-			if sErr := dlProgress.StallErr(); sErr != nil {
-				return fmt.Errorf("failed to download blob %s(%v): %w", b.info.Digest, b.info.Size, sErr)
+			},
+			func(totalSize int64) (io.WriterAt, func() error, func(), error) {
+				waitStart := time.Now()
+				target, fin, abort, ver, acqErr := b.transfer.BufferPool.AcquireTarget(dlCtx, totalSize)
+				if acqErr != nil {
+					return nil, nil, nil, acqErr
+				}
+				if waited := time.Since(waitStart); waited >= time.Second && b.transfer.Logger != nil {
+					b.transfer.Logger.Infof("Blob %s(%s) waited %s for buffer backpressure",
+						shortDig, units.HumanSize(float64(totalSize)), waited.Round(time.Millisecond))
+				}
+				dlStart = time.Now()
+				finalizeFn = fin
+				verifyFn = ver
+				return target, abort, nil, nil
+			},
+			func() (digest.Digest, error) {
+				if verifyFn == nil {
+					return "", nil
+				}
+				return verifyFn()
+			},
+		)
+		if chunkErr == nil && finalizeFn != nil {
+			bufBlob = finalizeFn()
+			pullMode = fmt.Sprintf("chunked:%d", b.transfer.PullThreads)
+		} else if chunkErr != nil {
+			if errors.Is(chunkErr, context.Canceled) || errors.Is(chunkErr, context.DeadlineExceeded) {
+				return fmt.Errorf("failed to download blob %s(%v): %w", b.info.Digest, b.info.Size, chunkErr)
+			}
+			if b.transfer.Logger != nil && !errors.Is(chunkErr, sync.ErrRangeNotSupported) {
+				b.transfer.Logger.Warnf("Chunked pull for blob %s failed (%v), falling back to single-stream pull", shortDig, chunkErr)
 			}
 		}
-		return fmt.Errorf("failed to download blob %s(%v): %w", b.info.Digest, b.info.Size, err)
+	}
+
+	if bufBlob == nil {
+		var dlProgress *sync.ProgressReader
+		var srcCloser io.Closer
+
+		bufBlob, err = b.transfer.BufferPool.AcquireAndFill(
+			dlCtx,
+			b.info.Size,
+			func() (io.ReadCloser, int64, error) {
+				if waited := time.Since(dlStart); waited >= time.Second && b.transfer.Logger != nil {
+					b.transfer.Logger.Infof("Blob %s(%s) waited %s for buffer backpressure",
+						shortDig, units.HumanSize(float64(b.info.Size)), waited.Round(time.Millisecond))
+				}
+				dlStart = time.Now()
+				rc, sz, err := src.GetABlobWithContext(dlCtx, b.info)
+				if err == nil {
+					srcCloser = rc
+				}
+				return rc, sz, err
+			},
+			func(r io.Reader, totalHint int64) (io.Reader, func()) {
+				dlProgress = sync.NewProgressReader(dlCtx, r, sync.ProgressConfig{
+					Stage:            "download",
+					Label:            shortDig,
+					Total:            totalHint,
+					ProgressInterval: b.transfer.ProgressInterval,
+					StallTimeout:     b.transfer.StallTimeout,
+					Logger:           b.transfer.Logger,
+					OnStall: func(_ *sync.StallError) {
+						dlCancel()
+						if srcCloser != nil {
+							_ = srcCloser.Close()
+						}
+					},
+				})
+				return dlProgress, dlProgress.Stop
+			},
+		)
+		if err != nil {
+			if dlProgress != nil {
+				if sErr := dlProgress.StallErr(); sErr != nil {
+					return fmt.Errorf("failed to download blob %s(%v): %w", b.info.Digest, b.info.Size, sErr)
+				}
+			}
+			return fmt.Errorf("failed to download blob %s(%v): %w", b.info.Digest, b.info.Size, err)
+		}
 	}
 	defer bufBlob.Close()
 
 	dlCost := time.Since(dlStart)
 	if b.transfer.Logger != nil {
-		b.transfer.Logger.Infof("Downloaded blob %s (%s, buffer=%s) in %s (%s)",
-			shortDig, units.HumanSize(float64(bufBlob.Size())), bufBlob.Medium(),
+		b.transfer.Logger.Infof("Downloaded blob %s (%s, buffer=%s, mode=%s) in %s (%s)",
+			shortDig, units.HumanSize(float64(bufBlob.Size())), bufBlob.Medium(), pullMode,
 			dlCost.Round(time.Millisecond), sync.FormatSpeed(bufBlob.Size(), dlCost))
 	}
 

@@ -164,11 +164,12 @@ func (r *RuleTask) Type() Type {
 func (r *RuleTask) listAllTags(ctx context.Context, sourceRegistry, sourceRepository string) ([]string, error) {
 	auth := r.getAuthFunc(sourceRegistry + "/" + sourceRepository)
 
-	imageSource, err := sync.NewImageSource(ctx, sourceRegistry, sourceRepository, "",
+	imageSource, err := sync.NewLazyImageSource(ctx, sourceRegistry, sourceRepository, "",
 		auth.Username, auth.Password, auth.Insecure, r.blobCache)
 	if err != nil {
 		return nil, fmt.Errorf("generate %s image source error: %w", sourceRegistry+"/"+sourceRepository, err)
 	}
+	imageSource.SetRegistriesConf(r.transfer.RegistriesConf, r.transfer.RegistriesConfDir)
 	defer imageSource.Close()
 
 	return imageSource.GetSourceRepoTags()

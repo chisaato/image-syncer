@@ -52,6 +52,10 @@ type Options struct {
 	MemBlobMax         int64
 	DiskBufferLimit    int64
 	TempDir            string
+	PullThreads        int
+	PullChunkSize      int64
+	RegistriesConf     string
+	RegistriesConfDir  string
 	ForceUpdate        bool
 	DisableExpandEnv   bool
 }
@@ -180,13 +184,17 @@ func NewSyncClient(opts Options) (*Client, error) {
 	})
 
 	transferOpts := task.TransferOptions{
-		BufferPool:       blobBuffer,
-		Logger:           logger,
-		ProgressInterval: opts.ProgressInterval,
-		StallTimeout:     opts.StallTimeout,
-		BlobTimeout:      opts.BlobTimeout,
-		MetaTimeout:      opts.MetaTimeout,
-		UploadRetries:    opts.UploadRetries,
+		BufferPool:        blobBuffer,
+		Logger:            logger,
+		ProgressInterval:  opts.ProgressInterval,
+		StallTimeout:      opts.StallTimeout,
+		BlobTimeout:       opts.BlobTimeout,
+		MetaTimeout:       opts.MetaTimeout,
+		UploadRetries:     opts.UploadRetries,
+		PullThreads:       opts.PullThreads,
+		PullChunkSize:     opts.PullChunkSize,
+		RegistriesConf:    opts.RegistriesConf,
+		RegistriesConfDir: opts.RegistriesConfDir,
 	}
 
 	return &Client{
@@ -237,8 +245,9 @@ func (c *Client) Run(ctx context.Context) error {
 
 	start := time.Now()
 
-	c.logger.Infof("Starting sync: proc=%d blob-proc=%d retries=%d upload-retries=%d log-level=%s mem-buffer=%s (max-blob=%s) disk-buffer=%s stall-timeout=%s blob-timeout=%s meta-timeout=%s",
-		c.routineNum, cap(c.blobSem), c.retries, c.transferOpts.UploadRetries, c.logger.GetLevel(),
+	c.logger.Infof("Starting sync: proc=%d blob-proc=%d pull-threads=%d pull-chunk=%s retries=%d upload-retries=%d log-level=%s mem-buffer=%s (max-blob=%s) disk-buffer=%s stall-timeout=%s blob-timeout=%s meta-timeout=%s",
+		c.routineNum, cap(c.blobSem), c.transferOpts.PullThreads, units.BytesSize(float64(c.transferOpts.PullChunkSize)),
+		c.retries, c.transferOpts.UploadRetries, c.logger.GetLevel(),
 		units.BytesSize(float64(c.memBufferLimit)), units.BytesSize(float64(c.memBlobMax)),
 		units.BytesSize(float64(c.diskBufferLimit)),
 		c.transferOpts.StallTimeout, c.transferOpts.BlobTimeout, c.transferOpts.MetaTimeout)
