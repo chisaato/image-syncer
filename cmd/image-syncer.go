@@ -57,6 +57,12 @@ var RootCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceErrors = true
 
+		cleanupPlugin, err := applyPluginEnv(cmd)
+		if err != nil {
+			return err
+		}
+		defer cleanupPlugin()
+
 		memLimit, err := parseByteSize("--mem-buffer-limit", memBufferLimitStr)
 		if err != nil {
 			return err

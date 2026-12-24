@@ -16,5 +16,4 @@ RUN chmod +x ./image-syncer \
   && rm -rf /var/cache/apk/* \
   && mkdir -p /etc/ssl/certs \
   && update-ca-certificates --fresh
-ENTRYPOINT ["image-syncer"]
-CMD ["--config", "/etc/image-syncer/image-syncer.json"]
+ENTRYPOINT ["/bin/image-syncer"]
