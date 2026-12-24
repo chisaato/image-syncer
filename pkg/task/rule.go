@@ -27,6 +27,7 @@ type RuleTask struct {
 	blobCache imgtypes.BlobInfoCache
 	blobDedup *sync.BlobDeduplicator
 	blobSem   chan struct{}
+	transfer  TransferOptions
 
 	syncCache *cache.SyncCache
 	cacheMode cache.Mode
@@ -43,6 +44,7 @@ type RuleOptions struct {
 	BlobCache       imgtypes.BlobInfoCache
 	BlobDedup       *sync.BlobDeduplicator
 	BlobSem         chan struct{}
+	Transfer        TransferOptions
 	SyncCache       *cache.SyncCache
 	CacheMode       cache.Mode
 	CacheTTL        time.Duration
@@ -68,6 +70,7 @@ func NewRuleTask(source, destination string, opts RuleOptions) (*RuleTask, error
 		blobCache:       opts.BlobCache,
 		blobDedup:       opts.BlobDedup,
 		blobSem:         opts.BlobSem,
+		transfer:        opts.Transfer,
 		syncCache:       opts.SyncCache,
 		cacheMode:       opts.CacheMode,
 		cacheTTL:        opts.CacheTTL,
@@ -118,6 +121,7 @@ func (r *RuleTask) Run(ctx context.Context) ([]Task, string, error) {
 					BlobCache:       r.blobCache,
 					BlobDedup:       r.blobDedup,
 					BlobSem:         r.blobSem,
+					Transfer:        r.transfer,
 					SyncCache:       r.syncCache,
 					CacheMode:       r.cacheMode,
 					CacheTTL:        r.cacheTTL,

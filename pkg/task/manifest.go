@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/AliyunContainerService/image-syncer/pkg/concurrent"
 	"github.com/AliyunContainerService/image-syncer/pkg/sync"
@@ -20,13 +21,14 @@ type ManifestTask struct {
 
 	counter *concurrent.Counter
 
-	bytes      []byte
-	digest     *digest.Digest
-	onComplete func()
+	bytes       []byte
+	digest      *digest.Digest
+	metaTimeout time.Duration
+	onComplete  func()
 }
 
 func NewManifestTask(manifestListTask Task, source *sync.ImageSource, destination *sync.ImageDestination,
-	counter *concurrent.Counter, bytes []byte, digest *digest.Digest) *ManifestTask {
+	counter *concurrent.Counter, bytes []byte, digest *digest.Digest, metaTimeout time.Duration) *ManifestTask {
 	return &ManifestTask{
 		primary:     manifestListTask,
 		source:      source,
@@ -34,6 +36,7 @@ func NewManifestTask(manifestListTask Task, source *sync.ImageSource, destinatio
 		counter:     counter,
 		bytes:       bytes,
 		digest:      digest,
+		metaTimeout: metaTimeout,
 	}
 }
 
@@ -44,7 +47,11 @@ func (m *ManifestTask) Run(ctx context.Context) ([]Task, string, error) {
 
 	var resultMsg string
 
-	if err := m.destination.PushManifest(m.bytes, m.digest); err != nil {
+	SetStage(ctx, "push-manifest")
+	pushCtx, cancel := withOptionalTimeout(ctx, m.metaTimeout)
+	err := m.destination.PushManifestWithContext(pushCtx, m.bytes, m.digest)
+	cancel()
+	if err != nil {
 		return nil, resultMsg, fmt.Errorf("failed to put manifest: %w", err)
 	}
 

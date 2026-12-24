@@ -102,14 +102,22 @@ func NewLazyImageSource(ctx context.Context, registry, repository, tagOrDigest, 
 
 // EnsureOpen opens the underlying types.ImageSource if it has not been opened yet.
 func (i *ImageSource) EnsureOpen() error {
+	return i.EnsureOpenWithContext(i.ctx)
+}
+
+// EnsureOpenWithContext opens the underlying types.ImageSource using the provided context.
+func (i *ImageSource) EnsureOpenWithContext(ctx context.Context) error {
 	if i.source != nil {
 		return nil
 	}
 	if i.tagOrDigest == "" {
 		return fmt.Errorf("cannot open image source without specified tag or digest")
 	}
+	if ctx == nil {
+		ctx = i.ctx
+	}
 
-	source, err := i.ref.NewImageSource(i.ctx, i.sysctx)
+	source, err := i.ref.NewImageSource(ctx, i.sysctx)
 	if err != nil {
 		return err
 	}
@@ -119,26 +127,50 @@ func (i *ImageSource) EnsureOpen() error {
 
 // GetManifestDigest issues a lightweight HEAD request to obtain the top-level manifest digest.
 func (i *ImageSource) GetManifestDigest() (digest.Digest, error) {
+	return i.GetManifestDigestWithContext(i.ctx)
+}
+
+// GetManifestDigestWithContext issues a lightweight HEAD request using the provided context.
+func (i *ImageSource) GetManifestDigestWithContext(ctx context.Context) (digest.Digest, error) {
 	if i.tagOrDigest == "" {
 		return "", fmt.Errorf("cannot get manifest digest without specified tag or digest")
 	}
-	return docker.GetDigest(i.ctx, i.sysctx, i.ref)
+	if ctx == nil {
+		ctx = i.ctx
+	}
+	return docker.GetDigest(ctx, i.sysctx, i.ref)
 }
 
 // GetManifest gets the top-level manifest file from source image.
 func (i *ImageSource) GetManifest() ([]byte, string, error) {
-	if err := i.EnsureOpen(); err != nil {
+	return i.GetManifestWithContext(i.ctx)
+}
+
+// GetManifestWithContext gets the top-level manifest file using the provided context.
+func (i *ImageSource) GetManifestWithContext(ctx context.Context) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = i.ctx
+	}
+	if err := i.EnsureOpenWithContext(ctx); err != nil {
 		return nil, "", fmt.Errorf("cannot get manifest file: %w", err)
 	}
-	return i.source.GetManifest(i.ctx, nil)
+	return i.source.GetManifest(ctx, nil)
 }
 
 // GetManifestByDigest gets a specific manifest (e.g. a sub-manifest in a list/index) by digest.
 func (i *ImageSource) GetManifestByDigest(d *digest.Digest) ([]byte, string, error) {
-	if err := i.EnsureOpen(); err != nil {
+	return i.GetManifestByDigestWithContext(i.ctx, d)
+}
+
+// GetManifestByDigestWithContext gets a specific manifest by digest using the provided context.
+func (i *ImageSource) GetManifestByDigestWithContext(ctx context.Context, d *digest.Digest) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = i.ctx
+	}
+	if err := i.EnsureOpenWithContext(ctx); err != nil {
 		return nil, "", fmt.Errorf("cannot get manifest file: %w", err)
 	}
-	return i.source.GetManifest(i.ctx, d)
+	return i.source.GetManifest(ctx, d)
 }
 
 // GetBlobInfos gets blob infos (layers and config) from non-list type manifests.
@@ -165,10 +197,18 @@ func (i *ImageSource) GetBlobInfos(manifestObjSlice ...manifest.Manifest) ([]Blo
 
 // GetABlob gets a blob from remote image.
 func (i *ImageSource) GetABlob(blobInfo types.BlobInfo) (io.ReadCloser, int64, error) {
-	if err := i.EnsureOpen(); err != nil {
+	return i.GetABlobWithContext(i.ctx, blobInfo)
+}
+
+// GetABlobWithContext gets a blob from remote image using the provided context.
+func (i *ImageSource) GetABlobWithContext(ctx context.Context, blobInfo types.BlobInfo) (io.ReadCloser, int64, error) {
+	if ctx == nil {
+		ctx = i.ctx
+	}
+	if err := i.EnsureOpenWithContext(ctx); err != nil {
 		return nil, 0, err
 	}
-	return i.source.GetBlob(i.ctx, types.BlobInfo{
+	return i.source.GetBlob(ctx, types.BlobInfo{
 		Digest:    blobInfo.Digest,
 		URLs:      blobInfo.URLs,
 		MediaType: blobInfo.MediaType,

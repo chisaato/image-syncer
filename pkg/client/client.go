@@ -16,6 +16,7 @@ import (
 	"github.com/AliyunContainerService/image-syncer/pkg/sync"
 	"github.com/AliyunContainerService/image-syncer/pkg/task"
 	"github.com/AliyunContainerService/image-syncer/pkg/utils/types"
+	"github.com/docker/go-units"
 	"github.com/fatih/color"
 	"github.com/panjf2000/ants/v2"
 	"github.com/sirupsen/logrus"
@@ -29,17 +30,28 @@ type Options struct {
 	AuthFile           string
 	ImagesFile         string
 	LogFile            string
+	LogLevel           string
 	SuccessImagesFile  string
 	OutputImagesFormat string
 	ProcNum            int
 	BlobProcNum        int
 	Retries            int
+	UploadRetries      int
 	OSFilterList       []string
 	ArchFilterList     []string
 	AttestationMode    string
 	CacheFile          string
 	CacheMode          string
 	CacheTTL           time.Duration
+	ProgressInterval   time.Duration
+	HeartbeatInterval  time.Duration
+	StallTimeout       time.Duration
+	BlobTimeout        time.Duration
+	MetaTimeout        time.Duration
+	MemBufferLimit     int64
+	MemBlobMax         int64
+	DiskBufferLimit    int64
+	TempDir            string
 	ForceUpdate        bool
 	DisableExpandEnv   bool
 }
@@ -47,6 +59,7 @@ type Options struct {
 // Client describes a synchronization client.
 type Client struct {
 	scheduler      *taskScheduler
+	tracker        *taskTracker
 	failedTaskList *concurrent.List
 	permanentFails *concurrent.List
 
@@ -65,9 +78,16 @@ type Client struct {
 	forceUpdate     bool
 	attestationMode sync.AttestationMode
 
-	blobCache imgtypes.BlobInfoCache
-	blobDedup *sync.BlobDeduplicator
-	blobSem   chan struct{}
+	blobCache  imgtypes.BlobInfoCache
+	blobDedup  *sync.BlobDeduplicator
+	blobSem    chan struct{}
+	blobBuffer *sync.BlobBufferPool
+
+	transferOpts      task.TransferOptions
+	heartbeatInterval time.Duration
+	memBufferLimit    int64
+	memBlobMax        int64
+	diskBufferLimit   int64
 
 	syncCache *cache.SyncCache
 	cacheFile string
@@ -116,7 +136,10 @@ func (s *taskScheduler) workerDone() {
 
 // NewSyncClient creates a synchronization client.
 func NewSyncClient(opts Options) (*Client, error) {
-	logger := NewFileLogger(opts.LogFile)
+	logger, err := NewFileLoggerWithLevel(opts.LogFile, opts.LogLevel)
+	if err != nil {
+		return nil, err
+	}
 
 	attMode, err := sync.ParseAttestationMode(opts.AttestationMode)
 	if err != nil {
@@ -149,8 +172,26 @@ func NewSyncClient(opts Options) (*Client, error) {
 		blobSem = make(chan struct{}, opts.BlobProcNum)
 	}
 
+	blobBuffer := sync.NewBlobBufferPool(sync.BlobBufferOptions{
+		MemLimit:   opts.MemBufferLimit,
+		MemBlobMax: opts.MemBlobMax,
+		DiskLimit:  opts.DiskBufferLimit,
+		TempDir:    opts.TempDir,
+	})
+
+	transferOpts := task.TransferOptions{
+		BufferPool:       blobBuffer,
+		Logger:           logger,
+		ProgressInterval: opts.ProgressInterval,
+		StallTimeout:     opts.StallTimeout,
+		BlobTimeout:      opts.BlobTimeout,
+		MetaTimeout:      opts.MetaTimeout,
+		UploadRetries:    opts.UploadRetries,
+	}
+
 	return &Client{
 		scheduler:      newTaskScheduler(),
+		tracker:        newTaskTracker(),
 		failedTaskList: concurrent.NewList(),
 		permanentFails: concurrent.NewList(),
 
@@ -170,9 +211,16 @@ func NewSyncClient(opts Options) (*Client, error) {
 		forceUpdate:     opts.ForceUpdate,
 		attestationMode: attMode,
 
-		blobCache: sync.NewBlobInfoCache(),
-		blobDedup: sync.NewBlobDeduplicator(),
-		blobSem:   blobSem,
+		blobCache:  sync.NewBlobInfoCache(),
+		blobDedup:  sync.NewBlobDeduplicator(),
+		blobSem:    blobSem,
+		blobBuffer: blobBuffer,
+
+		transferOpts:      transferOpts,
+		heartbeatInterval: opts.HeartbeatInterval,
+		memBufferLimit:    opts.MemBufferLimit,
+		memBlobMax:        opts.MemBlobMax,
+		diskBufferLimit:   opts.DiskBufferLimit,
 
 		syncCache: syncCache,
 		cacheFile: opts.CacheFile,
@@ -188,6 +236,18 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 
 	start := time.Now()
+
+	c.logger.Infof("Starting sync: proc=%d blob-proc=%d retries=%d upload-retries=%d log-level=%s mem-buffer=%s (max-blob=%s) disk-buffer=%s stall-timeout=%s blob-timeout=%s meta-timeout=%s",
+		c.routineNum, cap(c.blobSem), c.retries, c.transferOpts.UploadRetries, c.logger.GetLevel(),
+		units.BytesSize(float64(c.memBufferLimit)), units.BytesSize(float64(c.memBlobMax)),
+		units.BytesSize(float64(c.diskBufferLimit)),
+		c.transferOpts.StallTimeout, c.transferOpts.BlobTimeout, c.transferOpts.MetaTimeout)
+
+	hbCtx, cancelHB := context.WithCancel(ctx)
+	defer cancelHB()
+	if c.heartbeatInterval > 0 {
+		go c.runHeartbeat(hbCtx)
+	}
 
 	imageList, err := types.NewImageList(c.config.ImageList)
 	if err != nil {
@@ -211,6 +271,7 @@ func (c *Client) Run(ctx context.Context) error {
 				BlobCache:   c.blobCache,
 				BlobDedup:   c.blobDedup,
 				BlobSem:     c.blobSem,
+				Transfer:    c.transferOpts,
 				SyncCache:   c.syncCache,
 				CacheMode:   c.cacheMode,
 				CacheTTL:    c.cacheTTL,
@@ -233,7 +294,16 @@ func (c *Client) Run(ctx context.Context) error {
 			return
 		}
 
-		nextTasks, message, err := tTask.Run(ctx)
+		handle := c.tracker.start(tTask.String())
+		defer handle.Done()
+		taskCtx := task.WithStageReporter(ctx, handle)
+		taskStart := time.Now()
+
+		c.logger.Debugf("Start %v", tTask.String())
+
+		nextTasks, message, err := tTask.Run(taskCtx)
+		taskCost := time.Since(taskStart).Round(time.Millisecond)
+		lastStage := handle.Stage()
 		count, total := c.taskCounter.Increase()
 		finishedNumString := color.New(color.FgGreen).Sprintf("%d", count)
 		totalNumString := color.New(color.FgGreen).Sprintf("%d", total)
@@ -245,19 +315,19 @@ func (c *Client) Run(ctx context.Context) error {
 			} else {
 				c.permanentFails.PushBack(tTask)
 			}
-			c.logger.Errorf("Failed to execute %v: %v. Now %v/%v tasks have been processed.", tTask.String(), err,
-				finishedNumString, totalNumString)
+			c.logger.Errorf("Failed to execute %v [stage=%s, cost=%s]: %v. Now %v/%v tasks have been processed.",
+				tTask.String(), lastStage, taskCost, err, finishedNumString, totalNumString)
 		} else {
 			if tTask.Type() == task.ManifestType && tTask.GetPrimary() == nil {
 				c.successImagesList.Add(tTask.GetSource().String(), tTask.GetDestination().String())
 			}
 
 			if len(message) != 0 {
-				c.logger.Infof("Finish %v: %v. Now %v/%v tasks have been processed.", tTask.String(), message,
-					finishedNumString, totalNumString)
+				c.logger.Infof("Finish %v: %v (cost=%s). Now %v/%v tasks have been processed.", tTask.String(), message,
+					taskCost, finishedNumString, totalNumString)
 			} else {
-				c.logger.Infof("Finish %v. Now %v/%v tasks have been processed.", tTask.String(),
-					finishedNumString, totalNumString)
+				c.logger.Infof("Finish %v (cost=%s). Now %v/%v tasks have been processed.", tTask.String(),
+					taskCost, finishedNumString, totalNumString)
 			}
 		}
 
@@ -392,6 +462,31 @@ func (c *Client) handleTasks(ctx context.Context, routinePool *ants.PoolWithFunc
 		if err := routinePool.Invoke(item); err != nil {
 			c.scheduler.workerDone()
 			return fmt.Errorf("failed to invoke routine: %v", err)
+		}
+	}
+}
+
+func (c *Client) runHeartbeat(ctx context.Context) {
+	ticker := time.NewTicker(c.heartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.scheduler.mu.Lock()
+			active := c.scheduler.active
+			queued := c.scheduler.queue.Len()
+			c.scheduler.mu.Unlock()
+
+			inFlight, summary := c.tracker.snapshot(5)
+			if active == 0 && inFlight == 0 {
+				continue
+			}
+
+			c.logger.Infof("Heartbeat: active=%d queued=%d failed=%d | in-flight: %s",
+				active, queued, c.failedTaskList.Len(), summary)
 		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/AliyunContainerService/image-syncer/pkg/utils/auth"
 	"github.com/opencontainers/go-digest"
 	specsv1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/sirupsen/logrus"
 	"go.podman.io/image/v5/docker"
 	"go.podman.io/image/v5/manifest"
 	"go.podman.io/image/v5/types"
@@ -65,13 +66,13 @@ func NewImageDestination(ctx context.Context, registry, repository, tagOrDigest,
 	ctx = context.WithValue(ctx, utils.CTXKey("ImageDestination"), repository)
 	if username != "" && password != "" {
 		if auth.IsGCRPermanentServiceAccountToken(registry, username) {
-			fmt.Printf("Getting oauth2 token for %s...\n", username)
+			logrus.Infof("Getting oauth2 token for %s...", username)
 			token, expiry, err := auth.GCPTokenFromCreds(password)
 			if err != nil {
 				return nil, err
 			}
 
-			fmt.Printf("oauth2 token expiry: %s\n", expiry)
+			logrus.Infof("oauth2 token expiry: %s", expiry)
 			password = token
 			username = "oauth2accesstoken"
 		}
@@ -101,17 +102,38 @@ func NewImageDestination(ctx context.Context, registry, repository, tagOrDigest,
 // PushManifest pushes a manifest file to destination image.
 // If instanceDigest is not nil, it contains a digest of the specific manifest instance to write the manifest for.
 func (i *ImageDestination) PushManifest(manifestByte []byte, instanceDigest *digest.Digest) error {
-	return i.destination.PutManifest(i.ctx, manifestByte, instanceDigest)
+	return i.PushManifestWithContext(i.ctx, manifestByte, instanceDigest)
+}
+
+// PushManifestWithContext pushes a manifest file using the provided context.
+func (i *ImageDestination) PushManifestWithContext(ctx context.Context, manifestByte []byte, instanceDigest *digest.Digest) error {
+	if ctx == nil {
+		ctx = i.ctx
+	}
+	return i.destination.PutManifest(ctx, manifestByte, instanceDigest)
 }
 
 // CheckManifestChanged checks if manifest of specified tag or digest has changed.
 func (i *ImageDestination) CheckManifestChanged(destManifestBytes []byte, instanceDigest *digest.Digest) bool {
-	existManifestBytes := i.GetManifest(instanceDigest)
+	return i.CheckManifestChangedWithContext(i.ctx, destManifestBytes, instanceDigest)
+}
+
+// CheckManifestChangedWithContext checks if manifest of specified tag or digest has changed using ctx.
+func (i *ImageDestination) CheckManifestChangedWithContext(ctx context.Context, destManifestBytes []byte, instanceDigest *digest.Digest) bool {
+	existManifestBytes := i.GetManifestWithContext(ctx, instanceDigest)
 	return !manifestEqual(existManifestBytes, destManifestBytes)
 }
 
 // GetManifest retrieves the remote manifest (and recursively verifies sub-manifests exist for list/index types).
 func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
+	return i.GetManifestWithContext(i.ctx, instanceDigest)
+}
+
+// GetManifestWithContext retrieves the remote manifest using ctx.
+func (i *ImageDestination) GetManifestWithContext(ctx context.Context, instanceDigest *digest.Digest) []byte {
+	if ctx == nil {
+		ctx = i.ctx
+	}
 	var err error
 	var srcRef types.ImageReference
 
@@ -127,14 +149,14 @@ func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 		srcRef = i.ref
 	}
 
-	source, err := srcRef.NewImageSource(i.ctx, i.sysctx)
+	source, err := srcRef.NewImageSource(ctx, i.sysctx)
 	if err != nil {
 		// if the source cannot be created, manifest does not exist
 		return nil
 	}
 	defer source.Close()
 
-	tManifestByte, mimeType, err := source.GetManifest(i.ctx, instanceDigest)
+	tManifestByte, mimeType, err := source.GetManifest(ctx, instanceDigest)
 	if err != nil {
 		// if error happens, it's considered that the manifest does not exist
 		return nil
@@ -149,7 +171,7 @@ func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 		}
 
 		for _, manifestDescriptorElem := range manifestSchemaListObj.Manifests {
-			mfstBytes := i.GetManifest(&manifestDescriptorElem.Digest)
+			mfstBytes := i.GetManifestWithContext(ctx, &manifestDescriptorElem.Digest)
 			if mfstBytes == nil {
 				return nil
 			}
@@ -162,7 +184,7 @@ func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 		}
 
 		for _, manifestDescriptorElem := range ociIndexesObj.Manifests {
-			mfstBytes := i.GetManifest(&manifestDescriptorElem.Digest)
+			mfstBytes := i.GetManifestWithContext(ctx, &manifestDescriptorElem.Digest)
 			if mfstBytes == nil {
 				return nil
 			}
@@ -174,9 +196,17 @@ func (i *ImageDestination) GetManifest(instanceDigest *digest.Digest) []byte {
 
 // PutABlob pushes a blob to destination image.
 func (i *ImageDestination) PutABlob(blob io.ReadCloser, blobInfo types.BlobInfo, isConfig bool) error {
-	defer blob.Close()
+	return i.PutABlobWithContext(i.ctx, blob, blobInfo, isConfig)
+}
 
-	_, err := i.destination.PutBlob(i.ctx, blob, types.BlobInfo{
+// PutABlobWithContext pushes a blob to destination image using the provided context.
+func (i *ImageDestination) PutABlobWithContext(ctx context.Context, blob io.ReadCloser, blobInfo types.BlobInfo, isConfig bool) error {
+	defer blob.Close()
+	if ctx == nil {
+		ctx = i.ctx
+	}
+
+	_, err := i.destination.PutBlob(ctx, blob, types.BlobInfo{
 		Digest:    blobInfo.Digest,
 		Size:      blobInfo.Size,
 		MediaType: blobInfo.MediaType,
@@ -187,7 +217,15 @@ func (i *ImageDestination) PutABlob(blob io.ReadCloser, blobInfo types.BlobInfo,
 
 // CheckBlobExist checks if a blob exists for destination and tries to reuse/mount existing blobs via blobCache.
 func (i *ImageDestination) CheckBlobExist(blobInfo types.BlobInfo) (bool, error) {
-	exist, _, err := i.destination.TryReusingBlob(i.ctx, types.BlobInfo{
+	return i.CheckBlobExistWithContext(i.ctx, blobInfo)
+}
+
+// CheckBlobExistWithContext checks if a blob exists for destination using the provided context.
+func (i *ImageDestination) CheckBlobExistWithContext(ctx context.Context, blobInfo types.BlobInfo) (bool, error) {
+	if ctx == nil {
+		ctx = i.ctx
+	}
+	exist, _, err := i.destination.TryReusingBlob(ctx, types.BlobInfo{
 		Digest:    blobInfo.Digest,
 		Size:      blobInfo.Size,
 		MediaType: blobInfo.MediaType,

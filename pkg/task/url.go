@@ -24,6 +24,7 @@ type URLOptions struct {
 	BlobCache       imgtypes.BlobInfoCache
 	BlobDedup       *sync.BlobDeduplicator
 	BlobSem         chan struct{}
+	Transfer        TransferOptions
 	SyncCache       *cache.SyncCache
 	CacheMode       cache.Mode
 	CacheTTL        time.Duration
@@ -45,6 +46,7 @@ type URLTask struct {
 	blobCache imgtypes.BlobInfoCache
 	blobDedup *sync.BlobDeduplicator
 	blobSem   chan struct{}
+	transfer  TransferOptions
 
 	syncCache *cache.SyncCache
 	cacheMode cache.Mode
@@ -65,6 +67,7 @@ func NewURLTask(source, destination *utils.RepoURL,
 		blobCache:       opts.BlobCache,
 		blobDedup:       opts.BlobDedup,
 		blobSem:         opts.BlobSem,
+		transfer:        opts.Transfer,
 		syncCache:       opts.SyncCache,
 		cacheMode:       opts.CacheMode,
 		cacheTTL:        opts.CacheTTL,
@@ -99,18 +102,26 @@ func (u *URLTask) Run(ctx context.Context) ([]Task, string, error) {
 	if !u.forceUpdate && u.syncCache != nil {
 		if entry, ok := u.syncCache.Get(cacheKey); ok && entry.SourceDigest != "" {
 			if u.cacheTTL == 0 || time.Since(entry.SyncedAt) < u.cacheTTL {
-				if liveDigest, headErr := imageSource.GetManifestDigest(); headErr == nil &&
-					liveDigest != "" && liveDigest.String() == entry.SourceDigest {
+				SetStage(ctx, "head-source-digest")
+				headCtx, headCancel := withOptionalTimeout(ctx, u.transfer.MetaTimeout)
+				liveDigest, headErr := imageSource.GetManifestDigestWithContext(headCtx)
+				headCancel()
+				if headErr == nil && liveDigest != "" && liveDigest.String() == entry.SourceDigest {
 					return nil, "skip synchronization because source digest matches cache", nil
 				}
 			}
 		}
 	}
 
-	if err := imageSource.EnsureOpen(); err != nil {
+	SetStage(ctx, "open-source")
+	openSrcCtx, openSrcCancel := withOptionalTimeout(ctx, u.transfer.MetaTimeout)
+	err = imageSource.EnsureOpenWithContext(openSrcCtx)
+	openSrcCancel()
+	if err != nil {
 		return nil, "", fmt.Errorf("open %s image source error: %w", u.source.String(), err)
 	}
 
+	SetStage(ctx, "open-destination")
 	imageDestination, err := sync.NewImageDestination(ctx, u.destination.GetRegistry(), u.destination.GetRepo(),
 		u.destination.GetTagOrDigest(), u.destinationAuth.Username, u.destinationAuth.Password, u.destinationAuth.Insecure, u.blobCache)
 	if err != nil {
@@ -118,7 +129,7 @@ func (u *URLTask) Run(ctx context.Context) ([]Task, string, error) {
 		return nil, "", fmt.Errorf("generate %s image destination error: %w", u.destination.String(), err)
 	}
 
-	tasks, msg, err := u.generateSyncTasks(imageSource, imageDestination, cacheKey)
+	tasks, msg, err := u.generateSyncTasks(ctx, imageSource, imageDestination, cacheKey)
 	if err != nil || len(tasks) == 0 {
 		_ = imageSource.Close()
 		_ = imageDestination.Close()
@@ -160,13 +171,17 @@ func (u *URLTask) Type() Type {
 }
 
 // generateSyncTasks generates blob/manifest tasks recursively.
-func (u *URLTask) generateSyncTasks(source *sync.ImageSource, destination *sync.ImageDestination,
+func (u *URLTask) generateSyncTasks(ctx context.Context, source *sync.ImageSource, destination *sync.ImageDestination,
 	cacheKey string) ([]Task, string, error) {
-	manifestBytes, manifestType, err := source.GetManifest()
+	SetStage(ctx, "get-manifest")
+	mfstCtx, mfstCancel := withOptionalTimeout(ctx, u.transfer.MetaTimeout)
+	manifestBytes, manifestType, err := source.GetManifestWithContext(mfstCtx)
+	mfstCancel()
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to get manifest: %w", err)
 	}
 
+	SetStage(ctx, "parse-manifest-tree")
 	rootNode, err := sync.GenerateManifestTree(manifestBytes, manifestType,
 		u.osFilterList, u.archFilterList, u.attestationMode, source, false)
 	if err != nil {
@@ -180,19 +195,25 @@ func (u *URLTask) generateSyncTasks(source *sync.ImageSource, destination *sync.
 	srcDigest := digest.FromBytes(manifestBytes).String()
 	dstDigest := digest.FromBytes(rootNode.Bytes).String()
 
-	if !u.forceUpdate && !destination.CheckManifestChanged(rootNode.Bytes, nil) {
-		if u.syncCache != nil {
-			u.syncCache.Set(cacheKey, cache.Entry{
-				SourceDigest: srcDigest,
-				DestDigest:   dstDigest,
-				MediaType:    manifestType,
-				SyncedAt:     time.Now().UTC(),
-			})
+	if !u.forceUpdate {
+		SetStage(ctx, "check-dest-manifest")
+		chkCtx, chkCancel := withOptionalTimeout(ctx, u.transfer.MetaTimeout)
+		changed := destination.CheckManifestChangedWithContext(chkCtx, rootNode.Bytes, nil)
+		chkCancel()
+		if !changed {
+			if u.syncCache != nil {
+				u.syncCache.Set(cacheKey, cache.Entry{
+					SourceDigest: srcDigest,
+					DestDigest:   dstDigest,
+					MediaType:    manifestType,
+					SyncedAt:     time.Now().UTC(),
+				})
+			}
+			return nil, "skip synchronization because destination image exists", nil
 		}
-		return nil, "skip synchronization because destination image exists", nil
 	}
 
-	rootTask := NewManifestTask(nil, source, destination, nil, rootNode.Bytes, nil)
+	rootTask := NewManifestTask(nil, source, destination, nil, rootNode.Bytes, nil, u.transfer.MetaTimeout)
 	rootTask.onComplete = func() {
 		if u.syncCache != nil {
 			u.syncCache.Set(cacheKey, cache.Entry{
@@ -207,7 +228,7 @@ func (u *URLTask) generateSyncTasks(source *sync.ImageSource, destination *sync.
 	}
 
 	var ignoredSubManifests []string
-	leafTasks, err := u.buildSubtasksForNode(rootNode, rootTask, source, destination, &ignoredSubManifests)
+	leafTasks, err := u.buildSubtasksForNode(ctx, rootNode, rootTask, source, destination, &ignoredSubManifests)
 	if err != nil {
 		return nil, "", err
 	}
@@ -221,7 +242,7 @@ func (u *URLTask) generateSyncTasks(source *sync.ImageSource, destination *sync.
 	return leafTasks, resultMsg, nil
 }
 
-func (u *URLTask) buildSubtasksForNode(node *sync.ManifestInfo, currentTask *ManifestTask,
+func (u *URLTask) buildSubtasksForNode(ctx context.Context, node *sync.ManifestInfo, currentTask *ManifestTask,
 	source *sync.ImageSource, destination *sync.ImageDestination, ignoredSubManifests *[]string) ([]Task, error) {
 	if !node.IsList {
 		blobItems, err := source.GetBlobInfos(node.Obj)
@@ -236,7 +257,7 @@ func (u *URLTask) buildSubtasksForNode(node *sync.ManifestInfo, currentTask *Man
 
 		tasks := make([]Task, 0, len(blobItems))
 		for _, item := range blobItems {
-			tasks = append(tasks, NewBlobTask(currentTask, item.Info, item.IsConfig, u.blobDedup, u.blobSem))
+			tasks = append(tasks, NewBlobTask(currentTask, item.Info, item.IsConfig, u.blobDedup, u.blobSem, u.transfer))
 		}
 		return tasks, nil
 	}
@@ -245,14 +266,19 @@ func (u *URLTask) buildSubtasksForNode(node *sync.ManifestInfo, currentTask *Man
 	neededChildren := 0
 
 	for _, child := range node.Children {
-		if child.Digest != nil && !u.forceUpdate && !destination.CheckManifestChanged(child.Bytes, child.Digest) {
-			*ignoredSubManifests = append(*ignoredSubManifests, child.Digest.String())
-			continue
+		if child.Digest != nil && !u.forceUpdate {
+			chkCtx, chkCancel := withOptionalTimeout(ctx, u.transfer.MetaTimeout)
+			changed := destination.CheckManifestChangedWithContext(chkCtx, child.Bytes, child.Digest)
+			chkCancel()
+			if !changed {
+				*ignoredSubManifests = append(*ignoredSubManifests, child.Digest.String())
+				continue
+			}
 		}
 
 		neededChildren++
-		childTask := NewManifestTask(currentTask, source, destination, nil, child.Bytes, child.Digest)
-		childLeaves, err := u.buildSubtasksForNode(child, childTask, source, destination, ignoredSubManifests)
+		childTask := NewManifestTask(currentTask, source, destination, nil, child.Bytes, child.Digest, u.transfer.MetaTimeout)
+		childLeaves, err := u.buildSubtasksForNode(ctx, child, childTask, source, destination, ignoredSubManifests)
 		if err != nil {
 			return nil, err
 		}
